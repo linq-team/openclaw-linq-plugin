@@ -9,7 +9,17 @@ import {
   MediaFetchError,
   saveRemoteMedia,
 } from "openclaw/plugin-sdk/media-runtime";
-import type { ResolvedLinqAccount } from "./accounts.js";
+import { resolveChannelImplicitMentions } from "openclaw/plugin-sdk/channel-ingress-runtime";
+import { listLinqNumbers, type ResolvedLinqAccount } from "./accounts.js";
+import {
+  isLinqGroupAllowed,
+  linqGroupHistoryKey,
+  readLinqGroupHistory,
+  recordLinqGroupHistory,
+  resolveLinqGroupGate,
+  resolveLinqGroupHistoryLimit,
+  stripOwnLinqMentions,
+} from "./group.js";
 import {
   authorizeLinqSender,
   normalizeLinqSender,
@@ -18,6 +28,7 @@ import {
 } from "./ingress.js";
 import {
   getAttachmentUrlLinq,
+  isOwnMessageLinq,
   markAsReadLinq,
   sendMessageLinq,
   startTypingLinq,
@@ -30,7 +41,7 @@ import type {
 
 const CHANNEL_ID = "linq";
 // A retrying event blocks every later message in its chat, so give up after about 30 seconds of backoff.
-const MAX_MEDIA_ATTEMPTS = 6;
+const MAX_ATTEMPTS = 6;
 const MEDIA_UNAVAILABLE = "[attachment could not be downloaded]";
 
 type LinqInboundMedia = { id?: string; url: string; mimeType: string };
@@ -138,6 +149,10 @@ async function stageLinqMedia(
   }
 }
 
+/** Linq can leave a flag out; that must stay different from both answers. */
+const knownBoolean = (value: unknown) =>
+  typeof value === "boolean" ? value : undefined;
+
 export function normalizeLinqMessageReceivedData(
   raw: unknown,
 ): LinqMessageReceivedData | null {
@@ -157,7 +172,7 @@ export function normalizeLinqMessageReceivedData(
   ) {
     return {
       ...data,
-      is_group: data.is_group !== false,
+      is_group: knownBoolean(data.is_group),
     } as LinqMessageReceivedData;
   }
 
@@ -178,7 +193,7 @@ export function normalizeLinqMessageReceivedData(
 
   return {
     chat_id: chat.id,
-    is_group: chat.is_group !== false,
+    is_group: knownBoolean(chat.is_group),
     from: senderHandle.handle,
     recipient_phone:
       typeof chat.owner_handle?.handle === "string"
@@ -221,6 +236,11 @@ export async function dispatchLinqInboundEvent(params: {
   lifecycle?: ChannelIngressMonitorLifecycle;
   /** Failed deliveries of this event before the current one. */
   previousAttempts?: number;
+  /** Reads the `/activation` choice stored for a group session. */
+  readGroupActivation?: (session: {
+    agentId: string;
+    sessionKey: string;
+  }) => Promise<"mention" | "always" | undefined>;
   log?: LinqLog;
 }): Promise<void> {
   const { message, account, cfg, channelRuntime: rt } = params;
@@ -230,10 +250,11 @@ export async function dispatchLinqInboundEvent(params: {
       `linq: ignored message ${message.message.id}: ${reason}`,
     );
   if (message.is_from_me || !account.enabled) return;
-  // Groups must not be reclassified as a trusted direct message.
-  if (message.is_group !== false)
-    return ignore("it is not known to be a direct message");
-  if (!/^\+[1-9]\d{6,14}$/u.test(sender))
+  const isGroup = message.is_group;
+  // Guessing would either trust a group like a direct message or answer into the wrong session.
+  if (typeof isGroup !== "boolean")
+    return ignore("Linq did not say whether its chat is a group");
+  if (!sender || (!isGroup && !/^\+[1-9]\d{6,14}$/u.test(sender)))
     return ignore("the sender is not a phone number");
   if (!account.fromPhone || message.recipient_phone !== account.fromPhone)
     return ignore("it was sent to a different number than fromPhone");
@@ -241,25 +262,92 @@ export async function dispatchLinqInboundEvent(params: {
   const media = extractLinqMedia(message.message.parts);
   if (!text.trim() && !media.length)
     return ignore("it has no text, link or attachment");
+  if (isGroup) {
+    // Two agents that share a group would otherwise answer each other forever.
+    if (listLinqNumbers(cfg).has(sender))
+      return ignore("it comes from another number of this plugin");
+    if (!isLinqGroupAllowed({ cfg, account, chatId: message.chat_id }))
+      return ignore(`group ${message.chat_id} is not allowed`);
+  }
+  const commandText = isGroup
+    ? stripOwnLinqMentions(message.message.parts)
+    : text.trim();
   const route = rt.routing.resolveAgentRoute({
     cfg,
     channel: CHANNEL_ID,
     accountId: account.accountId,
-    peer: { kind: "direct", id: sender },
+    peer: isGroup
+      ? { kind: "group", id: message.chat_id }
+      : { kind: "direct", id: sender },
   });
-  const authorization = await authorizeLinqSender({
-    cfg,
-    account,
-    channelRuntime: rt,
-    sender,
-    text,
-    contextBinding: {
-      agentId: route.agentId,
-      sessionKey: route.sessionKey,
-      messageId: message.message.id,
-      inboundEventKind: "user_request",
-    },
-  });
+  const lastAttempt = (params.previousAttempts ?? 0) + 1 >= MAX_ATTEMPTS;
+  let group = isGroup
+    ? resolveLinqGroupGate({
+        cfg,
+        account,
+        agentId: route.agentId,
+        message,
+        text,
+        activation: await params.readGroupActivation?.({
+          agentId: route.agentId,
+          sessionKey: route.sessionKey,
+        }),
+      })
+    : undefined;
+  const isReplyToOwnMessage = async (messageId: string) => {
+    try {
+      return await isOwnMessageLinq(
+        messageId,
+        account.token,
+        params.lifecycle?.abortSignal,
+      );
+    } catch (error) {
+      params.lifecycle?.abortSignal.throwIfAborted();
+      if (!lastAttempt) throw error;
+      params.log?.warn?.(
+        `linq: could not check who sent the message that ${message.message.id} replies to; treating it as not addressed to the agent`,
+      );
+      return false;
+    }
+  };
+  const authorize = () =>
+    authorizeLinqSender({
+      cfg,
+      account,
+      channelRuntime: rt,
+      sender,
+      text: commandText,
+      ...(group ? { group: { ...group, chatId: message.chat_id } } : {}),
+      contextBinding: {
+        agentId: route.agentId,
+        sessionKey: route.sessionKey,
+        messageId: message.message.id,
+        inboundEventKind: "user_request",
+      },
+    });
+  let authorization = await authorize();
+  const repliedTo = message.message.reply_to?.message_id;
+  // Only for an allowed sender whose message would otherwise be skipped.
+  if (
+    group &&
+    authorization.activationAccess.shouldSkip &&
+    repliedTo &&
+    resolveChannelImplicitMentions({
+      cfg,
+      channel: CHANNEL_ID,
+      accountId: account.accountId,
+    }).replyToBot &&
+    (await isReplyToOwnMessage(repliedTo))
+  ) {
+    group = {
+      ...group,
+      mentionFacts: {
+        ...group.mentionFacts,
+        implicitMentionKinds: ["reply_to_bot"],
+      },
+    };
+    authorization = await authorize();
+  }
   if (!authorization.senderAccess.allowed) {
     if (authorization.senderAccess.decision === "pairing") {
       await issueLinqPairingChallenge({
@@ -272,6 +360,25 @@ export async function dispatchLinqInboundEvent(params: {
     }
     return;
   }
+  const historyKey = linqGroupHistoryKey(account.accountId, message.chat_id);
+  const historyLimit = group ? resolveLinqGroupHistoryLimit(cfg, account) : 0;
+  if (group && authorization.ingress.admission !== "dispatch") {
+    // Only an allowed sender who did not address the agent is kept as context.
+    if (authorization.activationAccess.shouldSkip)
+      recordLinqGroupHistory({
+        historyKey,
+        limit: historyLimit,
+        entry: {
+          sender,
+          body: [text.trim(), ...media.map(() => "<media:attachment>")]
+            .filter(Boolean)
+            .join("\n"),
+          timestamp: parseLinqTimestamp(message.received_at),
+          messageId: message.message.id,
+        },
+      });
+    return;
+  }
   params.lifecycle?.abortSignal.throwIfAborted();
   // URL-only facts are not staged as model attachments by the host. Download only
   // after sender authorization, using the host's bounded, SSRF-guarded media store.
@@ -279,7 +386,6 @@ export async function dispatchLinqInboundEvent(params: {
   const stagedKey = JSON.stringify([account.accountId, message.message.id]);
   const alreadyStaged = stagedMediaFor(stagedKey);
   let missingMedia = 0;
-  const lastAttempt = (params.previousAttempts ?? 0) + 1 >= MAX_MEDIA_ATTEMPTS;
   for (const [index, item] of media.entries()) {
     let staged = alreadyStaged.get(index) ?? null;
     // OpenClaw may have cleaned the saved file up since the last attempt.
@@ -308,22 +414,27 @@ export async function dispatchLinqInboundEvent(params: {
       `linq: ${missingMedia} attachment(s) unavailable for message ${message.message.id}; delivering without them`,
     );
   params.lifecycle?.abortSignal.throwIfAborted();
-  const replyTarget = "linq:chat:" + message.chat_id;
+  const replyTarget = `linq:${isGroup ? "group" : "chat"}:${message.chat_id}`;
   const bodyText = [
     text.trim() || (stagedMedia.length ? "<media:attachment>" : ""),
     ...Array<string>(missingMedia).fill(MEDIA_UNAVAILABLE),
   ]
     .filter(Boolean)
     .join("\n");
+  const history = group
+    ? readLinqGroupHistory({ historyKey, limit: historyLimit })
+    : undefined;
   const ctxPayload = rt.inbound.buildContext({
     channelIngress: authorization,
     channel: CHANNEL_ID,
     accountId: account.accountId,
     messageId: message.message.id,
     timestamp: parseLinqTimestamp(message.received_at),
-    from: "linq:" + sender,
+    from: isGroup ? replyTarget : "linq:" + sender,
     sender: { id: sender, name: sender },
-    conversation: { kind: "direct", id: sender, label: sender },
+    conversation: isGroup
+      ? { kind: "group", id: message.chat_id, label: message.chat_id }
+      : { kind: "direct", id: sender, label: sender },
     route: {
       agentId: route.agentId,
       accountId: account.accountId,
@@ -338,17 +449,38 @@ export async function dispatchLinqInboundEvent(params: {
     },
     message: {
       rawBody: bodyText,
-      commandBody: bodyText,
+      commandBody: isGroup ? commandText : bodyText,
       bodyForAgent: bodyText,
+      ...(group
+        ? {
+            senderLabel: sender,
+            inboundHistory: history?.entries,
+          }
+        : {}),
     },
     access: {
       commands: { authorized: authorization.commandAccess.authorized },
+      ...(group
+        ? {
+            mentions: {
+              ...group.mentionFacts,
+              // The host reads this one when it tells the agent why it was woken.
+              wasMentioned:
+                authorization.activationAccess.effectiveWasMentioned ??
+                group.mentionFacts.wasMentioned,
+              requireMention: group.requireMention,
+              effectiveWasMentioned:
+                authorization.activationAccess.effectiveWasMentioned,
+            },
+          }
+        : {}),
     },
     media: stagedMedia,
     extra: { Service: message.service },
   });
   if (message.service === "iMessage") {
-    void markAsReadLinq(message.chat_id, account.token);
+    // Linq has no read receipts in groups.
+    if (!isGroup) void markAsReadLinq(message.chat_id, account.token);
     void startTypingLinq(message.chat_id, account.token);
   }
   // Only replies OpenClaw does not queue itself use `deliver` below. A replay of this message
@@ -370,6 +502,10 @@ export async function dispatchLinqInboundEvent(params: {
       ctxPayload,
       ...(params.lifecycle
         ? bindIngressLifecycleToReplyOptions(params.lifecycle)
+        : {}),
+      // Commands never start a run, so they leave the waiting messages for the next question.
+      ...(history
+        ? { replyOptions: { onAgentRunStart: () => history.consume() } }
         : {}),
       delivery: {
         durable: { to: replyTarget },

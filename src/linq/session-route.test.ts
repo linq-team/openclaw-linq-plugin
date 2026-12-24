@@ -35,13 +35,18 @@ describe("Linq outbound session routing", () => {
     expect(route).not.toHaveProperty("recipientSessionExact");
   });
 
-  it("rejects unsupported group targets", () => {
+  it("routes group targets to the group's own session", () => {
     expect(
       resolveLinqOutboundSessionRoute({
         cfg: {},
         agentId: "main",
         target: "linq:group:group_1",
       }),
-    ).toBeNull();
+    ).toMatchObject({
+      sessionKey: "agent:main:linq:group:group_1",
+      peer: { kind: "group", id: "group_1" },
+      chatType: "group",
+      to: "linq:group:group_1",
+    });
   });
 });

@@ -136,7 +136,7 @@ if (!stage) {
     assert.equal(registry.channels[0].plugin.capabilities.reactions, false);
     assert.equal(
       JSON.stringify(registry.channels[0].plugin.capabilities.chatTypes),
-      '["direct"]',
+      '["direct","group"]',
     );
     console.log(
       "PASS built package loaded from neutral cwd: " +
@@ -398,6 +398,63 @@ if (!stage) {
       console.log(
         "PASS actual host command decisions: named senders only, also on open accounts",
       );
+      const mentioned = { canDetectMention: true, wasMentioned: true };
+      const unmentioned = { canDetectMention: true, wasMentioned: false };
+      for (const [name, settings, sender, mentionFacts, text, admission] of [
+        ["mention", {}, member, mentioned, "hi", "dispatch"],
+        ["no mention", {}, member, unmentioned, "hi", "skip"],
+        ["stranger", {}, stranger, mentioned, "hi", "drop"],
+        ["stranger, no mention", {}, stranger, unmentioned, "hi", "drop"],
+        ["stranger, open DMs", { dmPolicy: "open" }, stranger, mentioned, "hi", "drop"],
+        ["stranger, open groups", { groupPolicy: "open" }, stranger, mentioned, "hi", "dispatch"],
+        ["stranger command, open groups", { groupPolicy: "open" }, stranger, mentioned, "/reset", "drop"],
+        ["member command, no mention", {}, member, unmentioned, "/status", "dispatch"],
+        ["wildcard group list", { groupAllowFrom: ["*"] }, stranger, mentioned, "hi", "dispatch"],
+        ["wildcard group list, command", { groupAllowFrom: ["*"] }, stranger, mentioned, "/reset", "drop"],
+        ["wildcard DM list", { allowFrom: ["*"] }, stranger, mentioned, "hi", "drop"],
+        ["wildcard DM list, command", { allowFrom: ["*"] }, stranger, mentioned, "/reset", "drop"],
+        ["named sender next to a wildcard DM list", { allowFrom: ["*", member] }, member, mentioned, "hi", "dispatch"],
+        ["wildcard list, named command", { groupAllowFrom: ["*", member], allowFrom: [] }, member, mentioned, "/reset", "dispatch"],
+        ["wildcard list, groups disabled", { groupPolicy: "disabled", groupAllowFrom: ["*"] }, member, mentioned, "hi", "drop"],
+        ["own list", { groupAllowFrom: [stranger] }, stranger, mentioned, "hi", "dispatch"],
+        ["own list excludes DM sender", { groupAllowFrom: [stranger] }, member, mentioned, "hi", "drop"],
+        ["email", { groupAllowFrom: ["Dana@Example.com"] }, "dana@example.com", mentioned, "hi", "dispatch"],
+        ["reply to bot", {}, member, { ...unmentioned, implicitMentionKinds: ["reply_to_bot"] }, "hi", "dispatch"],
+        ["empty list", { allowFrom: [] }, member, mentioned, "hi", "drop"],
+      ]) {
+        const config = {
+          ...cfg,
+          channels: { linq: { ...cfg.channels.linq, ...settings } },
+        };
+        const account = resolveLinqAccount({ cfg: config });
+        const result = await authorizeLinqSender({
+          cfg: config,
+          account,
+          // The stranger is approved for direct messages, which must not carry into groups.
+          channelRuntime: {
+            ...rt.channel,
+            pairing: {
+              ...rt.channel.pairing,
+              readAllowFromStore: async () => [stranger],
+            },
+          },
+          sender,
+          text,
+          group: {
+            chatId: "g1",
+            policy: account.config.groupPolicy ?? "allowlist",
+            requireMention: true,
+            mentionFacts,
+          },
+        });
+        assert.equal(result.ingress.admission, admission, "group: " + name);
+        assert.equal(
+          result.activationAccess.shouldSkip,
+          admission === "skip",
+          "only an allowed sender is kept as context: " + name,
+        );
+      }
+      console.log("PASS actual host group sender, mention and command decisions");
       console.log(
         "PASS actual host pairing/allowlist/open/disabled decisions and bound context",
       );

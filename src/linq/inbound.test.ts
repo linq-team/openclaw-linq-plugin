@@ -9,6 +9,7 @@ const saveMedia = vi.hoisted(() =>
   vi.fn(async () => ({ path: "/fixture/photo.png", contentType: "image/png" })),
 );
 const attachmentUrl = vi.hoisted(() => vi.fn());
+const ownMessage = vi.hoisted(() => vi.fn(async () => false));
 const MediaFetchError = vi.hoisted(
   () =>
     class extends Error {
@@ -27,6 +28,7 @@ vi.mock("openclaw/plugin-sdk/media-runtime", () => ({
 }));
 vi.mock("./send.js", () => ({
   getAttachmentUrlLinq: attachmentUrl,
+  isOwnMessageLinq: ownMessage,
   sendMessageLinq: send,
   markAsReadLinq: send,
   startTypingLinq: send,
@@ -54,6 +56,8 @@ function fixture(allowed = true) {
   const authorization = {
     senderAccess: { allowed, decision: allowed ? "allow" : "deny" },
     commandAccess: { authorized: allowed },
+    ingress: { admission: allowed ? "dispatch" : "drop" },
+    activationAccess: { shouldSkip: false },
   };
   const context = { SessionKey: "agent:main:linq:direct:+15555550102" };
   const rt = {
@@ -329,7 +333,7 @@ describe("inbound binding", () => {
       await expect(run()).rejects.toThrow("pending event will retry");
     });
   });
-  it("normalizes current envelopes and marks unknown group status unsafe", () => {
+  it("normalizes current envelopes and keeps an unknown group status unknown", () => {
     expect(normalizeLinqMessageReceivedData(data)).toMatchObject({
       is_group: false,
       chat_id: "c1",
@@ -341,7 +345,7 @@ describe("inbound binding", () => {
         ...data,
         chat: { ...data.chat, is_group: undefined },
       })?.is_group,
-    ).toBe(true);
+    ).toBeUndefined();
     for (const value of [null, {}, [], { parts: null }])
       expect(normalizeLinqMessageReceivedData(value)).toBeNull();
   });
@@ -396,6 +400,7 @@ describe("inbound binding", () => {
   it("drops wrong lines, groups, own messages and denied senders before presence or dispatch", async () => {
     for (const patch of [
       { is_group: true },
+      { is_group: undefined },
       { from: "first.last@outlook.com" },
       { from: "firstlast@outlook.com" },
       { is_from_me: true },

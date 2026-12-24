@@ -134,7 +134,23 @@ function mergeLinqAccountConfig(
     base.allowFrom = base.allowFrom?.filter(
       (entry) => String(entry).trim() !== "*",
     );
+  if (account.groupPolicy !== undefined && account.groupPolicy !== "open") {
+    const named = base.groupAllowFrom?.filter(
+      (entry) => String(entry).trim() !== "*",
+    );
+    base.groupAllowFrom = named?.length ? named : undefined;
+  }
   return { ...base, ...account };
+}
+
+/** Every number this plugin answers on. */
+export function listLinqNumbers(cfg: OpenClawConfig): Set<string> {
+  const base = cfg.channels?.linq as LinqAccountConfig | undefined;
+  return new Set(
+    [base, ...Object.values(base?.accounts ?? {})].flatMap((account) =>
+      account?.fromPhone ? [account.fromPhone] : [],
+    ),
+  );
 }
 
 function resolveToken(
