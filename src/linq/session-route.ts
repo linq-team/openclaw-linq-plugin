@@ -12,18 +12,16 @@ export function resolveLinqOutboundSessionRoute(
       params.resolvedTarget?.to ?? params.target,
       params.accountId ?? undefined,
     );
-    if (parsed.kind === "group") {
-      return null;
-    }
     const target = formatLinqTarget(parsed);
     const peerId = parsed.kind === "phone" ? parsed.phone : parsed.chatId;
+    const chatType = parsed.kind === "group" ? "group" : "direct";
     const route = buildChannelOutboundSessionRoute({
       cfg: params.cfg,
       agentId: params.agentId,
       channel: "linq",
       accountId: parsed.accountId ?? params.accountId,
-      peer: { kind: "direct", id: peerId },
-      chatType: "direct",
+      peer: { kind: chatType, id: peerId },
+      chatType,
       from: target,
       to: target,
     });

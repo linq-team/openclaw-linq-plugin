@@ -70,7 +70,7 @@ For outbound-only set `inboundEnabled: false`; no webhook route is registered. `
 - `open` deliberately accepts anyone, even when `allowFrom` is absent. A `"*"` in `allowFrom` does the same under `pairing` and `allowlist`; setup removes it when an account stops being open.
 - `disabled` blocks inbound DMs; `enabled: false` disables the whole account.
 
-**Upgrade notice:** an omitted policy no longer implicitly opens the bot to everyone. Explicit old `open` configurations remain open; review that choice. Groups, messages from the bot and messages addressed to another Linq line never enter the direct-message agent route. Email-only iMessage sender identities are not supported and are ignored; only E.164 phone senders are admitted. The log says why a message was ignored. Replies use the provider chat id. Slash commands work for approved senders. When an account is open to anyone, only senders listed in `allowFrom` can run them; a `"*"` entry or an earlier pairing approval does not count.
+**Upgrade notice:** an omitted policy no longer implicitly opens the bot to everyone. Explicit old `open` configurations remain open; review that choice. Groups, messages from the bot and messages addressed to another Linq line never enter the direct-message agent route. In direct messages, email-only iMessage sender identities are ignored; only E.164 phone senders are admitted. The log says why a message was ignored. Replies use the provider chat id. Slash commands work for approved senders. When an account is open to anyone, only senders listed in `allowFrom` can run them; a `"*"` entry or an earlier pairing approval does not count.
 
 ### Separate conversations
 
@@ -81,6 +81,33 @@ OpenClaw keeps **all direct messages in one conversation by default**, so the ag
 ```
 
 Setup asks about this when it has not been decided yet, and the Gateway logs a warning when several people share a conversation. The setting applies to every OpenClaw channel.
+
+### Group chats
+
+The agent joins a group when someone adds the Linq number to it. Groups follow OpenClaw's [shared group rules](https://docs.openclaw.ai/channels/groups):
+
+- **Who can trigger it:** `groupPolicy` defaults to `allowlist`, which accepts senders in `groupAllowFrom`, or the senders named in `allowFrom` when that is unset. Opening direct messages (`dmPolicy: "open"`, a `"*"` in `allowFrom`) and pairing approvals never open groups. `groupPolicy: "open"` or a `"*"` in `groupAllowFrom` accepts any member; `disabled` ignores groups. Messages from the plugin's other numbers are ignored, so two agents cannot answer each other forever. Entries can be phone numbers or Apple ID emails.
+- **Which groups:** setting `groups` limits the agent to the listed Linq chat ids. Use `"*"` for every group; an empty list allows none. The log names the chat id of a group it ignores.
+- **When it replies:** when it is mentioned, when someone replies to one of its messages, or when the text matches a configured `mentionPatterns` entry. SMS and RCS members cannot send a real mention, so give them a pattern. Set `requireMention: false` on a group, or have an owner (`commands.ownerAllowFrom`) send `/activation always` in it, to answer every allowed message. Once `commands.ownerAllowFrom` is set, OpenClaw runs slash commands for those owners only, on every channel.
+- **What it sees:** messages from allowed senders that did not trigger a reply are included as context with the next one, up to `historyLimit` (default 20, which is also the most OpenClaw shows; `0` turns it off). A slash command leaves them for the next question. Messages from other members are never passed to the agent. This context is held in memory and is lost on restart.
+- **Which tools:** `tools` limits what the agent can use in a group, and `toolsBySender` does so for one member, for example `"id:+15555550102"`. A member's own setting replaces the group's, so repeat what should stay denied.
+
+```json
+{
+  "channels": {
+    "linq": {
+      "groupPolicy": "allowlist",
+      "groupAllowFrom": ["+15555550102", "dana@example.com"],
+      "groups": {
+        "*": { "requireMention": true, "tools": { "deny": ["exec"] } }
+      }
+    }
+  },
+  "messages": { "groupChat": { "mentionPatterns": ["\\bclaw\\b"] } }
+}
+```
+
+Each group has its own session, separate from direct messages. To send to a group, use `linq:group:<chat_id>`.
 
 ### Multiple accounts
 
@@ -101,7 +128,9 @@ Targets: `linq:+15555550102`, `linq:chat:<chat_id>`, `linq:<accountId>:+15555550
 | Sender policy/routing                    | Stable host ingress and account-scoped pairing                    |
 | Webhook persistence/replay/restart       | Host SQLite ingress queue                                         |
 | Durable final replies                    | Host message adapter, receipts, fences and idempotency keys       |
-| Groups, reactions, edit, unsend          | **Not implemented**; not advertised                               |
+| Group chats                              | Mention-gated text and media; no read receipts (Linq limitation)  |
+| Sending mentions, managing group members | **Not implemented**                                               |
+| Reactions, edit, unsend                  | **Not implemented**; not advertised                               |
 | Native voice notes, calls, live location | **Not implemented**; ordinary audio files may be media            |
 
 Provider plan, recipient, file-size, format, throughput and outbound engagement limits still apply. Inbound attachments use the host SSRF guard, a 100 MiB per-file cap, a 30-second deadline and local staging before agent dispatch. A temporary download failure is retried for up to six attempts; a permanent one (deleted, refused or over the cap) is not. Either way the message is then delivered with a note in place of the attachment, so later messages in that chat are not held up. Local files must pass host media-root/read policy. Uploads use the host SSRF guard; no Linq bearer token goes to the upload host. Remote media must be reachable by Linq. Attachment URLs do not expire by default. On Linq's opt-in ephemeral tier they last 15 minutes and the file is removed after roughly 24–48 hours; the plugin requests a fresh URL when one is refused.
@@ -110,7 +139,7 @@ Provider plan, recipient, file-size, format, throughput and outbound engagement 
 
 Only Standard Webhooks `webhook-id`, `webhook-timestamp` and `webhook-signature` authentication is accepted. Signatures cover original bytes with five-minute timestamp tolerance. Bodies are capped at 1 MiB with a five-second read deadline. No unsigned/legacy-header fallback.
 
-For valid messages, HTTP 200 is withheld until the full envelope is durably admitted. Storage failure returns a retryable error. Event ids deduplicate in-flight/completed events within host standard retention; per-chat lanes preserve queued ordering and pending work resumes after restart. Unsupported event types and authenticated groups are safely ignored. This is at-least-once processing with deduplication, **not end-to-end exactly-once** across provider/network/model failures.
+For valid messages, HTTP 200 is withheld until the full envelope is durably admitted. Storage failure returns a retryable error. Event ids deduplicate in-flight/completed events within host standard retention; per-chat lanes preserve queued ordering and pending work resumes after restart. Unsupported event types are safely ignored. This is at-least-once processing with deduplication, **not end-to-end exactly-once** across provider/network/model failures.
 
 Outgoing sends use provider idempotency keys and real receipts. Server errors, timeouts and network failures are retried up to five times over about 15 seconds; 429 responses are retried as Retry-After asks. Every retry repeats the same key, so Linq returns the original message instead of sending a second one. A reply interrupted by a Gateway crash is sent again with that same key after the restart; OpenClaw waits about a minute before it does. Other refusals are surfaced with Linq's error code. Linq refuses a first message to a new number when it contains a link or is a reply. Presence failure does not fail a valid message.
 

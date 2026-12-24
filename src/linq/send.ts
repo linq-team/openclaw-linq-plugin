@@ -18,6 +18,16 @@ import type { LinqSendResult } from "./types.js";
 
 const BASE = "https://api.linqapp.com/api/partner/v3";
 const UA = "OpenClaw-Linq/1.0";
+/** Recent messages this process sent, so a reply to one needs no lookup. */
+const ownMessageIds = new Set<string>();
+const MAX_OWN_MESSAGE_IDS = 1000;
+
+function rememberOwnMessage(messageId: string): void {
+  ownMessageIds.add(messageId);
+  if (ownMessageIds.size > MAX_OWN_MESSAGE_IDS)
+    ownMessageIds.delete(ownMessageIds.values().next().value!);
+}
+
 const RETRY_DELAYS_MS = [1_000, 2_000, 4_000, 8_000];
 
 export type LinqSendOpts = {
@@ -186,8 +196,6 @@ export async function sendMessageLinq(
   opts: LinqSendOpts = {},
 ): Promise<LinqSendResult> {
   const target = parseLinqTarget(to, opts.accountId ?? opts.account?.accountId);
-  if (target.kind === "group")
-    throw new Error("Linq group sends are not enabled in this plugin version");
   if (opts.accountId && target.accountId && opts.accountId !== target.accountId)
     throw new Error("Linq target account does not match selected account");
   if (
@@ -247,7 +255,7 @@ export async function sendMessageLinq(
   const chatId =
     data.chat_id ??
     data.chat?.id ??
-    (target.kind === "chat" ? target.chatId : undefined);
+    (target.kind === "phone" ? undefined : target.chatId);
   if (
     typeof messageId !== "string" ||
     !messageId ||
@@ -258,6 +266,7 @@ export async function sendMessageLinq(
       "Linq accepted the request without a usable receipt; delivery outcome is unknown",
     );
   }
+  rememberOwnMessage(messageId);
   return {
     messageId,
     chatId,
@@ -318,4 +327,33 @@ export async function getAttachmentUrlLinq(
   }
   const data = (await response.json()) as { download_url?: unknown };
   return typeof data.download_url === "string" ? data.download_url : null;
+}
+
+/** Whether this line sent the message. Throws when Linq cannot say right now. */
+export async function isOwnMessageLinq(
+  messageId: string,
+  token: string,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  if (ownMessageIds.has(messageId)) return true;
+  const timeout = AbortSignal.timeout(5000);
+  const response = await fetch(
+    BASE + "/messages/" + encodeURIComponent(messageId),
+    {
+      headers: { Authorization: "Bearer " + token, "User-Agent": UA },
+      redirect: "error",
+      signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+    },
+  );
+  if (!response.ok) {
+    await response.body?.cancel();
+    const { status } = response;
+    if (status >= 500 || status === 408 || status === 429)
+      throw new Error(`Linq message lookup failed (HTTP ${status})`);
+    // The message is gone or belongs to someone else.
+    return false;
+  }
+  const data = (await response.json()) as { is_from_me?: unknown };
+  if (data.is_from_me === true) rememberOwnMessage(messageId);
+  return data.is_from_me === true;
 }

@@ -60,12 +60,20 @@ describe("Linq send contract", () => {
       ],
     });
   });
-  it("rejects groups, cross-account selection, disabled accounts and unauthorized local files", async () => {
+  it("sends to a group through its chat id", async () => {
+    const fetcher = vi.fn(async () =>
+      Response.json({ message: { id: "m1" }, chat_id: "g1" }),
+    );
+    vi.stubGlobal("fetch", fetcher);
+    await sendMessageLinq("linq:group:g1", "hi", { config: cfg });
+    expect(fetcher).toHaveBeenCalledWith(
+      expect.stringMatching(/\/chats\/g1\/messages$/),
+      expect.anything(),
+    );
+  });
+  it("rejects cross-account selection, disabled accounts and unauthorized local files", async () => {
     const fetcher = vi.fn();
     vi.stubGlobal("fetch", fetcher);
-    await expect(
-      sendMessageLinq("linq:group:c1", "hi", { config: cfg }),
-    ).rejects.toThrow(/group/);
     await expect(
       sendMessageLinq("linq:chat:c1", "hi", {
         config: {

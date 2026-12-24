@@ -1,11 +1,15 @@
 import { createHash } from "node:crypto";
-import type { ChannelIngressContextBinding } from "openclaw/plugin-sdk/channel-ingress-runtime";
+import {
+  resolveChannelImplicitMentions,
+  type ChannelIngressContextBinding,
+} from "openclaw/plugin-sdk/channel-ingress-runtime";
 import { createChannelPairingChallengeIssuer } from "openclaw/plugin-sdk/channel-pairing";
 import type {
   OpenClawConfig,
   PluginRuntime,
 } from "openclaw/plugin-sdk/channel-core";
 import type { ResolvedLinqAccount } from "./accounts.js";
+import type { LinqGroupGate } from "./group.js";
 import { sendMessageLinq } from "./send.js";
 
 const CHANNEL_ID = "linq";
@@ -27,6 +31,8 @@ export function normalizeLinqSender(value: string): string {
   return /^\+[1-9]\d{6,14}$/u.test(phone) ? phone : trimmed.toLowerCase();
 }
 
+const isWildcard = (entry: string | number) => String(entry).trim() === "*";
+
 export async function authorizeLinqSender(params: {
   cfg: OpenClawConfig;
   account: ResolvedLinqAccount;
@@ -34,17 +40,23 @@ export async function authorizeLinqSender(params: {
   sender: string;
   text?: string;
   contextBinding?: ChannelIngressContextBinding;
+  /** Present only for group chats. */
+  group?: LinqGroupGate & { chatId: string };
 }) {
+  const { group } = params;
   const dmPolicy = params.account.config.dmPolicy ?? "pairing";
   const configuredAllowFrom = params.account.config.allowFrom ?? [];
   // Linq historically treated dmPolicy=open as unconditional access.
   const allowFrom =
-    dmPolicy === "open" ? [...configuredAllowFrom, "*"] : configuredAllowFrom;
-  // Letting anyone chat must not let anyone run commands, so those need a named sender.
-  const openToAnyone = allowFrom.some((entry) => String(entry).trim() === "*");
+    dmPolicy === "open" && !group
+      ? [...configuredAllowFrom, "*"]
+      : configuredAllowFrom;
   const namedAllowFrom = configuredAllowFrom.filter(
-    (entry) => String(entry).trim() !== "*",
+    (entry) => !isWildcard(entry),
   );
+  // Opening direct messages to anyone does not open groups; that takes a group setting.
+  const groupAllowFrom = params.account.config.groupAllowFrom ?? namedAllowFrom;
+  const openGroup = groupAllowFrom.some(isWildcard);
   return await params.channelRuntime.inbound.ingress.resolveStable({
     channelId: CHANNEL_ID,
     accountId: params.account.accountId,
@@ -60,17 +72,44 @@ export async function authorizeLinqSender(params: {
         accountId: params.account.accountId,
       }),
     subject: { stableId: params.sender },
-    conversation: { kind: "direct", id: params.sender },
-    event: { mayPair: true },
+    conversation: group
+      ? { kind: "group", id: group.chatId }
+      : { kind: "direct", id: params.sender },
+    event: { mayPair: !group },
     dmPolicy,
+    ...(group
+      ? {
+          groupPolicy:
+            openGroup && group.policy === "allowlist" ? "open" : group.policy,
+          groupAllowFrom: groupAllowFrom.filter((entry) => !isWildcard(entry)),
+          mentionFacts: group.mentionFacts,
+          policy: {
+            groupAllowFromFallbackToAllowFrom: false,
+            activation: {
+              requireMention: group.requireMention,
+              allowTextCommands: true,
+              implicitMentions: resolveChannelImplicitMentions({
+                cfg: params.cfg,
+                channel: CHANNEL_ID,
+                accountId: params.account.accountId,
+              }),
+            },
+          },
+        }
+      : {}),
     contextBinding: params.contextBinding,
     command: {
       requested: true,
+      // Blocks commands from members of an open group who may chat but not control the agent.
+      ...(group ? { allowTextCommands: true } : {}),
+      // Letting anyone chat must not let anyone run commands, so those need a named sender.
+      ...(allowFrom.some(isWildcard)
+        ? { commandOwnerAllowFrom: namedAllowFrom }
+        : {}),
       hasControlCommand: params.channelRuntime.text.hasControlCommand(
         params.text ?? "",
         params.cfg,
       ),
-      ...(openToAnyone ? { commandOwnerAllowFrom: namedAllowFrom } : {}),
     },
     allowFrom,
   });

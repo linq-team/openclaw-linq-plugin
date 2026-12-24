@@ -1,6 +1,8 @@
 {
   "id": "linq",
-  "channels": ["linq"],
+  "channels": [
+    "linq"
+  ],
   "configSchema": {
     "type": "object",
     "additionalProperties": false,
@@ -39,7 +41,12 @@
             "pattern": "^\\+[1-9]\\d{6,14}$"
           },
           "dmPolicy": {
-            "enum": ["pairing", "allowlist", "open", "disabled"]
+            "enum": [
+              "pairing",
+              "allowlist",
+              "open",
+              "disabled"
+            ]
           },
           "allowFrom": {
             "type": "array",
@@ -53,6 +60,96 @@
                 }
               ]
             }
+          },
+          "groupPolicy": {
+            "enum": [
+              "open",
+              "allowlist",
+              "disabled"
+            ]
+          },
+          "groupAllowFrom": {
+            "type": "array",
+            "items": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "number"
+                }
+              ]
+            }
+          },
+          "groups": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "requireMention": {
+                  "type": "boolean"
+                },
+                "tools": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "allow": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "alsoAllow": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "deny": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    }
+                  }
+                },
+                "toolsBySender": {
+                  "type": "object",
+                  "propertyNames": {
+                    "pattern": "^(?:\\*|(?:id|e164|name|username|channel):.+)$"
+                  },
+                  "additionalProperties": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                      "allow": {
+                        "type": "array",
+                        "items": {
+                          "type": "string"
+                        }
+                      },
+                      "alsoAllow": {
+                        "type": "array",
+                        "items": {
+                          "type": "string"
+                        }
+                      },
+                      "deny": {
+                        "type": "array",
+                        "items": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "historyLimit": {
+            "type": "integer",
+            "minimum": 0
           },
           "webhookUrl": {
             "type": "string",
@@ -96,10 +193,17 @@
           "secretRef": {
             "type": "object",
             "additionalProperties": false,
-            "required": ["source", "id"],
+            "required": [
+              "source",
+              "id"
+            ],
             "properties": {
               "source": {
-                "enum": ["env", "file", "exec"]
+                "enum": [
+                  "env",
+                  "file",
+                  "exec"
+                ]
               },
               "provider": {
                 "type": "string",
@@ -113,7 +217,10 @@
           }
         },
         "not": {
-          "required": ["apiToken", "tokenFile"]
+          "required": [
+            "apiToken",
+            "tokenFile"
+          ]
         }
       },
       "label": "Linq",

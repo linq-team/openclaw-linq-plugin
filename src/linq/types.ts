@@ -28,7 +28,17 @@ export type LinqIncomingMessage = {
   reply_to?: { message_id: string; part_index?: number };
 };
 
-export type LinqTextPart = { type: "text"; value: string };
+export type LinqMention = {
+  handle: string;
+  is_me: boolean;
+  /** `[start, end)` in UTF-16 code units of the part's value. */
+  range: [number, number];
+};
+export type LinqTextPart = {
+  type: "text";
+  value: string;
+  mentions?: LinqMention[] | null;
+};
 /** A rich link preview; the URL is not repeated in a text part. */
 export type LinqLinkPart = { type: "link"; value: string };
 export type LinqMediaPart = {
@@ -82,6 +92,14 @@ export type LinqSecretRef = {
   id: string;
 };
 
+type LinqToolPolicy = { allow?: string[]; alsoAllow?: string[]; deny?: string[] };
+export type LinqGroupConfig = {
+  requireMention?: boolean;
+  tools?: LinqToolPolicy;
+  /** Tool policy for one member, keyed by `id:<phone or email>`. */
+  toolsBySender?: Record<string, LinqToolPolicy>;
+};
+
 /** Per-account config for the Linq channel (mirrors the Zod schema shape). */
 export type LinqAccountConfig = {
   name?: string;
@@ -96,6 +114,14 @@ export type LinqAccountConfig = {
   dmPolicy?: "pairing" | "allowlist" | "open" | "disabled";
   /** Allowed sender IDs (phone numbers or "*"). */
   allowFrom?: Array<string | number>;
+  /** Group access policy (default: allowlist). */
+  groupPolicy?: "open" | "allowlist" | "disabled";
+  /** Senders who may trigger the agent in groups (default: the named allowFrom entries). */
+  groupAllowFrom?: Array<string | number>;
+  /** Per-group settings keyed by Linq chat id, or "*" for every group. */
+  groups?: Record<string, LinqGroupConfig>;
+  /** Unanswered group messages to include as context (default: 20, 0 disables). */
+  historyLimit?: number;
   /** Webhook URL for inbound messages from Linq. */
   inboundEnabled?: boolean;
   webhookUrl?: string;

@@ -24,6 +24,26 @@ const secretRefSchema = z
   })
   .strict();
 
+const toolListSchema = z.array(z.string()).optional();
+const toolPolicySchema = z
+  .object({
+    allow: toolListSchema,
+    alsoAllow: toolListSchema,
+    deny: toolListSchema,
+  })
+  .strict();
+// OpenClaw refuses keys without a type, but only once a message arrives.
+const senderKeyPattern = /^(?:\*|(?:id|e164|name|username|channel):.+)$/;
+const groupConfigSchema = z
+  .object({
+    requireMention: z.boolean().optional(),
+    tools: toolPolicySchema.optional(),
+    toolsBySender: z
+      .record(z.string().regex(senderKeyPattern), toolPolicySchema)
+      .optional(),
+  })
+  .strict();
+
 // No defaults here: OpenClaw would write them into every named account, where they would
 // replace the top-level value the account should inherit. The code applies them instead.
 export const LinqAccountConfigSchema: z.ZodType<Record<string, unknown>> =
@@ -39,6 +59,10 @@ export const LinqAccountConfigSchema: z.ZodType<Record<string, unknown>> =
           .enum(["pairing", "allowlist", "open", "disabled"])
           .optional(),
         allowFrom: z.array(allowFromEntrySchema).optional(),
+        groupPolicy: z.enum(["open", "allowlist", "disabled"]).optional(),
+        groupAllowFrom: z.array(allowFromEntrySchema).optional(),
+        groups: z.record(z.string(), groupConfigSchema).optional(),
+        historyLimit: z.number().int().min(0).optional(),
         inboundEnabled: z.boolean().optional(),
         webhookUrl: publicWebhookUrlSchema.optional(),
         webhookSecret: z.union([z.string().min(1), secretRefSchema]).optional(),
@@ -72,6 +96,17 @@ export const LinqAccountConfigSchema: z.ZodType<Record<string, unknown>> =
 
 export const LinqConfigSchema = LinqAccountConfigSchema;
 
+const toolListJsonSchema = { type: "array", items: { type: "string" } };
+const toolPolicyJsonSchema = {
+  type: "object",
+  additionalProperties: false,
+  properties: {
+    allow: toolListJsonSchema,
+    alsoAllow: toolListJsonSchema,
+    deny: toolListJsonSchema,
+  },
+};
+
 const linqAccountJsonSchemaProperties = {
   enabled: { type: "boolean" },
   name: { type: "string", minLength: 1 },
@@ -87,6 +122,28 @@ const linqAccountJsonSchemaProperties = {
     type: "array",
     items: { anyOf: [{ type: "string" }, { type: "number" }] },
   },
+  groupPolicy: { enum: ["open", "allowlist", "disabled"] },
+  groupAllowFrom: {
+    type: "array",
+    items: { anyOf: [{ type: "string" }, { type: "number" }] },
+  },
+  groups: {
+    type: "object",
+    additionalProperties: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        requireMention: { type: "boolean" },
+        tools: toolPolicyJsonSchema,
+        toolsBySender: {
+          type: "object",
+          propertyNames: { pattern: senderKeyPattern.source },
+          additionalProperties: toolPolicyJsonSchema,
+        },
+      },
+    },
+  },
+  historyLimit: { type: "integer", minimum: 0 },
   inboundEnabled: { type: "boolean" },
   webhookUrl: { type: "string", format: "uri", pattern: "^https://" },
   webhookSecret: {
