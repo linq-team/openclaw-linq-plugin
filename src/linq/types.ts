@@ -31,6 +31,7 @@ export type LinqIncomingMessage = {
 export type LinqTextPart = { type: "text"; value: string };
 export type LinqMediaPart = {
   type: "media";
+  id?: string;
   url?: string;
   attachment_id?: string;
   filename?: string;

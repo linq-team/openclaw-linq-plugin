@@ -260,3 +260,27 @@ export const startTypingLinq = (id: string, token: string) =>
   optionalAction(id, token, "typing");
 export const stopTypingLinq = (id: string, token: string) =>
   optionalAction(id, token, "typing", "DELETE");
+
+/** Returns the attachment's current download URL, or null when Linq no longer has it. */
+export async function getAttachmentUrlLinq(
+  attachmentId: string,
+  token: string,
+  signal?: AbortSignal,
+): Promise<string | null> {
+  const timeout = AbortSignal.timeout(10_000);
+  const response = await fetch(
+    BASE + "/attachments/" + encodeURIComponent(attachmentId),
+    {
+      headers: { Authorization: "Bearer " + token, "User-Agent": UA },
+      redirect: "error",
+      signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+    },
+  );
+  if (!response.ok) {
+    await response.body?.cancel();
+    if (response.status === 404) return null;
+    throw new Error("Linq attachment lookup failed: HTTP " + response.status);
+  }
+  const data = (await response.json()) as { download_url?: unknown };
+  return typeof data.download_url === "string" ? data.download_url : null;
+}

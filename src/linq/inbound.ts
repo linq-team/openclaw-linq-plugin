@@ -3,7 +3,10 @@ import {
   type ChannelIngressMonitorLifecycle,
 } from "openclaw/plugin-sdk/channel-outbound";
 import type { OpenClawConfig } from "openclaw/plugin-sdk/channel-core";
-import { saveRemoteMedia } from "openclaw/plugin-sdk/media-runtime";
+import {
+  MediaFetchError,
+  saveRemoteMedia,
+} from "openclaw/plugin-sdk/media-runtime";
 import type { ResolvedLinqAccount } from "./accounts.js";
 import {
   authorizeLinqSender,
@@ -12,6 +15,7 @@ import {
   type LinqChannelRuntime,
 } from "./ingress.js";
 import {
+  getAttachmentUrlLinq,
   markAsReadLinq,
   sendMessageLinq,
   startTypingLinq,
@@ -24,6 +28,11 @@ import type {
 } from "./types.js";
 
 const CHANNEL_ID = "linq";
+// A retrying event blocks every later message in its chat, so give up after about 30 seconds of backoff.
+const MAX_MEDIA_ATTEMPTS = 6;
+const MEDIA_UNAVAILABLE = "[attachment could not be downloaded]";
+
+type LinqInboundMedia = { id?: string; url: string; mimeType: string };
 
 type LinqLog = {
   info?: (message: string) => void;
@@ -43,14 +52,67 @@ export function extractLinqText(
 }
 
 function extractLinqMedia(
-  parts: Array<{ type: string; url?: string; mime_type?: string }>,
-): Array<{ url: string; mimeType: string }> {
+  parts: Array<{ type: string; id?: string; url?: string; mime_type?: string }>,
+): LinqInboundMedia[] {
   return parts
     .filter(
       (part): part is LinqMediaPart & { url: string; mime_type: string } =>
         part?.type === "media" && Boolean(part.url) && Boolean(part.mime_type),
     )
-    .map((part) => ({ url: part.url, mimeType: part.mime_type }));
+    .map((part) => ({ id: part.id, url: part.url, mimeType: part.mime_type }));
+}
+
+function isPermanentMediaError(error: unknown): boolean {
+  if (!(error instanceof MediaFetchError)) return false;
+  if (error.code === "max_bytes") return true;
+  const status = error.status ?? 0;
+  return (
+    error.code === "http_error" &&
+    status >= 400 &&
+    status < 500 &&
+    status !== 408 &&
+    status !== 429
+  );
+}
+
+/** Resolves to null when the attachment can never be downloaded; throws when a retry may help. */
+async function stageLinqMedia(
+  item: LinqInboundMedia,
+  token: string,
+  signal?: AbortSignal,
+): Promise<{ path: string; contentType: string } | null> {
+  const save = async (url: string) => {
+    const saved = await saveRemoteMedia({
+      url,
+      requireHttps: true,
+      maxBytes: 100 * 1024 * 1024,
+      timeoutMs: 30_000,
+      readIdleTimeoutMs: 10_000,
+      requestInit: { signal },
+      fallbackContentType: item.mimeType,
+      subdir: "inbound",
+    });
+    return {
+      path: saved.path,
+      contentType: saved.contentType ?? item.mimeType,
+    };
+  };
+  try {
+    return await save(item.url);
+  } catch (error) {
+    if (!isPermanentMediaError(error)) throw error;
+    if ((error as MediaFetchError).code === "max_bytes" || !item.id)
+      return null;
+  }
+  // Signed URLs expire while an event waits, so ask Linq for a current one before giving up.
+  const url = await getAttachmentUrlLinq(item.id, token, signal);
+  if (!url) return null;
+  try {
+    return await save(url);
+  } catch (error) {
+    if (isPermanentMediaError(error)) return null;
+    throw error;
+  }
 }
 
 export function normalizeLinqMessageReceivedData(
@@ -134,6 +196,8 @@ export async function dispatchLinqInboundEvent(params: {
   message: LinqMessageReceivedData;
   channelRuntime: LinqChannelRuntime;
   lifecycle?: ChannelIngressMonitorLifecycle;
+  /** Failed deliveries of this event before the current one. */
+  previousAttempts?: number;
   log?: LinqLog;
 }): Promise<void> {
   const { message, account, cfg, channelRuntime: rt } = params;
@@ -185,33 +249,40 @@ export async function dispatchLinqInboundEvent(params: {
   params.lifecycle?.abortSignal.throwIfAborted();
   // URL-only facts are not staged as model attachments by the host. Download only
   // after sender authorization, using the host's bounded, SSRF-guarded media store.
-  const stagedMedia = [];
+  const stagedMedia: Array<{ path: string; contentType: string }> = [];
+  let missingMedia = 0;
+  const lastAttempt = (params.previousAttempts ?? 0) + 1 >= MAX_MEDIA_ATTEMPTS;
   for (const item of media) {
+    let staged: Awaited<ReturnType<typeof stageLinqMedia>> = null;
     try {
-      const saved = await saveRemoteMedia({
-        url: item.url,
-        requireHttps: true,
-        maxBytes: 100 * 1024 * 1024,
-        timeoutMs: 30_000,
-        readIdleTimeoutMs: 10_000,
-        requestInit: { signal: params.lifecycle?.abortSignal },
-        fallbackContentType: item.mimeType,
-        subdir: "inbound",
-      });
-      stagedMedia.push({
-        path: saved.path,
-        contentType: saved.contentType ?? item.mimeType,
-      });
-    } catch {
-      // Provider attachment URLs can contain credentials; do not expose them in errors.
-      throw new Error(
-        "Linq inbound attachment could not be staged; pending event will retry",
+      staged = await stageLinqMedia(
+        item,
+        account.token,
+        params.lifecycle?.abortSignal,
       );
+    } catch {
+      params.lifecycle?.abortSignal.throwIfAborted();
+      // Provider attachment URLs can contain credentials; do not expose them in errors.
+      if (!lastAttempt)
+        throw new Error(
+          "Linq inbound attachment could not be staged; pending event will retry",
+        );
     }
+    if (staged) stagedMedia.push(staged);
+    else missingMedia++;
   }
+  if (missingMedia)
+    params.log?.warn?.(
+      `linq: ${missingMedia} attachment(s) unavailable for message ${message.message.id}; delivering without them`,
+    );
   params.lifecycle?.abortSignal.throwIfAborted();
   const replyTarget = "linq:chat:" + message.chat_id;
-  const bodyText = text.trim() || "<media:attachment>";
+  const bodyText = [
+    text.trim() || (stagedMedia.length ? "<media:attachment>" : ""),
+    ...Array<string>(missingMedia).fill(MEDIA_UNAVAILABLE),
+  ]
+    .filter(Boolean)
+    .join("\n");
   const ctxPayload = rt.inbound.buildContext({
     channelIngress: authorization,
     channel: CHANNEL_ID,

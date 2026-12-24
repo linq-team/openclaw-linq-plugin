@@ -30,6 +30,7 @@ export function createLinqIngress(params: {
   deliver: (
     event: LinqWebhookEvent,
     lifecycle: ChannelIngressMonitorLifecycle,
+    claim: { attempts: number },
   ) => Promise<void>;
   abortSignal?: AbortSignal;
   onError?: (error: unknown) => void;
@@ -183,7 +184,7 @@ export async function monitorLinqProvider(
       opts.runtime?.error?.(
         "Linq ingress failed; durable pending events will retry",
       ),
-    deliver: async (event, lifecycle) => {
+    deliver: async (event, lifecycle, claim) => {
       const current = readConfig();
       const currentAccount = resolveLinqAccount({
         cfg: current,
@@ -202,6 +203,7 @@ export async function monitorLinqProvider(
         message,
         channelRuntime: rt.channel,
         lifecycle,
+        previousAttempts: claim.attempts,
         log: opts.runtime,
       });
     },

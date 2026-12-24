@@ -8,10 +8,24 @@ const send = vi.hoisted(() => vi.fn(async () => ({})));
 const saveMedia = vi.hoisted(() =>
   vi.fn(async () => ({ path: "/fixture/photo.png", contentType: "image/png" })),
 );
+const attachmentUrl = vi.hoisted(() => vi.fn());
+const MediaFetchError = vi.hoisted(
+  () =>
+    class extends Error {
+      constructor(
+        readonly code: string,
+        readonly status?: number,
+      ) {
+        super(code);
+      }
+    },
+);
 vi.mock("openclaw/plugin-sdk/media-runtime", () => ({
+  MediaFetchError,
   saveRemoteMedia: saveMedia,
 }));
 vi.mock("./send.js", () => ({
+  getAttachmentUrlLinq: attachmentUrl,
   sendMessageLinq: send,
   markAsReadLinq: send,
   startTypingLinq: send,
@@ -111,6 +125,84 @@ describe("inbound binding", () => {
       "Linq inbound attachment could not be staged; pending event will retry",
     );
     expect(allowed.rt.inbound.dispatch).not.toHaveBeenCalled();
+  });
+  describe("unavailable attachments", () => {
+    const saved = { path: "/fixture/photo.png", contentType: "image/png" };
+    const run = async (previousAttempts = 0, parts: unknown[] = []) => {
+      const { rt } = fixture();
+      const log = { warn: vi.fn() };
+      await dispatchLinqInboundEvent({
+        cfg,
+        account: resolveLinqAccount({ cfg }),
+        message: normalizeLinqMessageReceivedData({
+          ...data,
+          parts: [
+            ...parts,
+            {
+              type: "media",
+              id: "a1",
+              url: "https://example.com/old?private=secret",
+              mime_type: "image/png",
+            },
+          ],
+        })!,
+        channelRuntime: rt as never,
+        previousAttempts,
+        log,
+      });
+      expect(rt.inbound.dispatch).toHaveBeenCalledOnce();
+      const [context] = rt.inbound.buildContext.mock.calls[0] as unknown as [
+        { message: { rawBody: string }; media: unknown[] },
+      ];
+      return { body: context.message.rawBody, media: context.media, log };
+    };
+    // Reset implementations too, so an unused one-time result cannot leak into the next test.
+    beforeEach(() => {
+      saveMedia.mockReset().mockResolvedValue(saved);
+      attachmentUrl.mockReset();
+    });
+
+    it("downloads from a fresh URL when the stored one is refused", async () => {
+      saveMedia.mockRejectedValueOnce(new MediaFetchError("http_error", 403));
+      attachmentUrl.mockResolvedValueOnce("https://example.com/fresh");
+      expect(await run()).toMatchObject({
+        body: "<media:attachment>",
+        media: [saved],
+      });
+      expect(attachmentUrl).toHaveBeenCalledWith("a1", "fixture", undefined);
+      expect(saveMedia).toHaveBeenLastCalledWith(
+        expect.objectContaining({ url: "https://example.com/fresh" }),
+      );
+    });
+    it("delivers the text at once when the attachment is gone", async () => {
+      saveMedia.mockRejectedValueOnce(new MediaFetchError("http_error", 404));
+      attachmentUrl.mockResolvedValueOnce(null);
+      const result = await run(0, [{ type: "text", value: "look" }]);
+      expect(result.body).toBe("look\n[attachment could not be downloaded]");
+      expect(result.media).toEqual([]);
+      expect(result.log.warn).toHaveBeenCalledOnce();
+      expect(result.log.warn.mock.calls[0][0]).not.toContain("secret");
+    });
+    it("does not look up or retry a file over the size cap", async () => {
+      saveMedia.mockRejectedValueOnce(new MediaFetchError("max_bytes"));
+      expect((await run()).body).toBe("[attachment could not be downloaded]");
+      expect(attachmentUrl).not.toHaveBeenCalled();
+      expect(saveMedia).toHaveBeenCalledOnce();
+    });
+    it.each([
+      ["network", undefined, "fetch_failed"],
+      ["server", 503, "http_error"],
+      ["rate limit", 429, "http_error"],
+    ])("retries a %s failure, then delivers without it", async (_n, status, code) => {
+      saveMedia.mockRejectedValue(new MediaFetchError(code, status));
+      await expect(run(4)).rejects.toThrow("pending event will retry");
+      expect((await run(5)).body).toBe("[attachment could not be downloaded]");
+    });
+    it("retries when the lookup itself fails", async () => {
+      saveMedia.mockRejectedValue(new MediaFetchError("http_error", 403));
+      attachmentUrl.mockRejectedValue(new Error("HTTP 500"));
+      await expect(run()).rejects.toThrow("pending event will retry");
+    });
   });
   it("normalizes current envelopes and marks unknown group status unsafe", () => {
     expect(normalizeLinqMessageReceivedData(data)).toMatchObject({
