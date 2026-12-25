@@ -52,6 +52,7 @@ const cfg = {
 function fixture(allowed = true) {
   const authorization = {
     senderAccess: { allowed, decision: allowed ? "allow" : "deny" },
+    commandAccess: { authorized: allowed },
   };
   const context = { SessionKey: "agent:main:linq:direct:+15555550102" };
   const rt = {
@@ -73,6 +74,21 @@ function fixture(allowed = true) {
 }
 beforeEach(() => vi.clearAllMocks());
 describe("inbound binding", () => {
+  it("passes the host's command decision to the turn", async () => {
+    for (const authorized of [true, false]) {
+      const { rt, authorization } = fixture();
+      authorization.commandAccess.authorized = authorized;
+      await dispatchLinqInboundEvent({
+        cfg,
+        account: resolveLinqAccount({ cfg }),
+        message: normalizeLinqMessageReceivedData(data)!,
+        channelRuntime: rt as never,
+      });
+      expect(rt.inbound.buildContext).toHaveBeenCalledWith(
+        expect.objectContaining({ access: { commands: { authorized } } }),
+      );
+    }
+  });
   it("stages authorized attachments before dispatch and never fetches denied media", async () => {
     const message = normalizeLinqMessageReceivedData({
       ...data,

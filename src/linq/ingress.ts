@@ -39,6 +39,11 @@ export async function authorizeLinqSender(params: {
   // Linq historically treated dmPolicy=open as unconditional access.
   const allowFrom =
     dmPolicy === "open" ? [...configuredAllowFrom, "*"] : configuredAllowFrom;
+  // Letting anyone chat must not let anyone run commands, so those need a named sender.
+  const openToAnyone = allowFrom.some((entry) => String(entry).trim() === "*");
+  const namedAllowFrom = configuredAllowFrom.filter(
+    (entry) => String(entry).trim() !== "*",
+  );
   return await params.channelRuntime.inbound.ingress.resolveStable({
     channelId: CHANNEL_ID,
     accountId: params.account.accountId,
@@ -64,6 +69,7 @@ export async function authorizeLinqSender(params: {
         params.text ?? "",
         params.cfg,
       ),
+      ...(openToAnyone ? { commandOwnerAllowFrom: namedAllowFrom } : {}),
     },
     allowFrom,
   });

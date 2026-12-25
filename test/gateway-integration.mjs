@@ -168,7 +168,13 @@ gateway.stderr.on("data", (data) => {
   output += data;
 });
 const url = "http://127.0.0.1:" + port + "/linq-proof";
-async function post(id, sender = "+15555550102", signed = true, media = false) {
+async function post(
+  id,
+  sender = "+15555550102",
+  signed = true,
+  media = false,
+  text = "LINQ_GATEWAY_FIXTURE_TEXT",
+) {
   const body = JSON.stringify({
     webhook_version: "2026-02-03",
     event_id: id,
@@ -182,7 +188,7 @@ async function post(id, sender = "+15555550102", signed = true, media = false) {
       },
       sender_handle: { handle: sender },
       parts: [
-        { type: "text", value: "LINQ_GATEWAY_FIXTURE_TEXT" },
+        { type: "text", value: text },
         ...(media
           ? [
               {
@@ -245,9 +251,17 @@ try {
   for (let i = 0; i < 120 && sends.length < 2; i++) await sleep(250);
   assert.equal(sends.length, 2, "media reply missing: " + output);
   assert(modelImages > 0, "model must receive usable image bytes");
+  const callsBeforeCommand = modelCalls;
+  assert.equal(
+    await post("command", undefined, true, false, "/status"),
+    200,
+  );
+  for (let i = 0; i < 120 && sends.length < 3; i++) await sleep(250);
+  assert.equal(sends.length, 3, "command reply missing: " + output);
+  assert.equal(modelCalls, callsBeforeCommand, "command must not reach model");
   passed = true;
   console.log(
-    "PASS real Gateway lifecycle, signed HTTP ingress, agent/model text and image bytes, automatic durable replies, replay and sender denial (synthetic provider/model)",
+    "PASS real Gateway lifecycle, signed HTTP ingress, agent/model text and image bytes, automatic durable replies, slash command reply, replay and sender denial (synthetic provider/model)",
   );
 } finally {
   gateway.kill("SIGTERM");

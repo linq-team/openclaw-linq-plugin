@@ -70,7 +70,7 @@ For outbound-only set `inboundEnabled: false`; no webhook route is registered. `
 - `open` deliberately accepts anyone, even when `allowFrom` is absent.
 - `disabled` blocks inbound DMs; `enabled: false` disables the whole account.
 
-**Upgrade notice:** an omitted policy no longer implicitly opens the bot to everyone. Explicit old `open` configurations remain open; review that choice. Groups, messages from the bot and messages addressed to another Linq line never enter the direct-message agent route. Email-only iMessage sender identities are not supported and are ignored; only E.164 phone senders are admitted. Sessions bind to the sender phone; replies use the provider chat id. Host command authorization is carried through the stable ingress result and context builder.
+**Upgrade notice:** an omitted policy no longer implicitly opens the bot to everyone. Explicit old `open` configurations remain open; review that choice. Groups, messages from the bot and messages addressed to another Linq line never enter the direct-message agent route. Email-only iMessage sender identities are not supported and are ignored; only E.164 phone senders are admitted. Sessions bind to the sender phone; replies use the provider chat id. Slash commands work for approved senders. When an account is open to anyone, only senders listed in `allowFrom` can run them; a `"*"` entry does not count.
 
 ### Multiple accounts
 

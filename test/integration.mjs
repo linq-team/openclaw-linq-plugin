@@ -290,6 +290,42 @@ if (!stage) {
           assert.equal(ctx.SessionKey, binding.sessionKey);
         }
       }
+      const member = "+15555550102";
+      const stranger = "+15555550999";
+      for (const [name, settings, sender, authorized, approved = []] of [
+        ["allowlist, listed", { dmPolicy: "allowlist" }, member, true],
+        ["allowlist, stranger", { dmPolicy: "allowlist" }, stranger, false],
+        ["pairing, approved", { dmPolicy: "pairing" }, stranger, true, [stranger]],
+        ["pairing, stranger", { dmPolicy: "pairing" }, stranger, false],
+        ["open, listed", { dmPolicy: "open" }, member, true],
+        ["open, stranger", { dmPolicy: "open" }, stranger, false],
+        ["open, no list", { dmPolicy: "open", allowFrom: undefined }, stranger, false],
+        ["open, wildcard", { dmPolicy: "open", allowFrom: ["*"] }, stranger, false],
+        ["allowlist, wildcard", { dmPolicy: "allowlist", allowFrom: ["*"] }, stranger, false],
+        ["allowlist, wildcard and listed", { dmPolicy: "allowlist", allowFrom: ["*", member] }, member, true],
+      ]) {
+        const config = {
+          ...cfg,
+          channels: { linq: { ...cfg.channels.linq, ...settings } },
+        };
+        const result = await authorizeLinqSender({
+          cfg: config,
+          account: resolveLinqAccount({ cfg: config }),
+          channelRuntime: {
+            ...rt.channel,
+            pairing: {
+              ...rt.channel.pairing,
+              readAllowFromStore: async () => approved,
+            },
+          },
+          sender,
+          text: "/status",
+        });
+        assert.equal(result.commandAccess.authorized, authorized, name);
+      }
+      console.log(
+        "PASS actual host command decisions: named senders only, also on open accounts",
+      );
       console.log(
         "PASS actual host pairing/allowlist/open/disabled decisions and bound context",
       );

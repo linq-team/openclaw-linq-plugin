@@ -309,6 +309,9 @@ export async function dispatchLinqInboundEvent(params: {
       commandBody: bodyText,
       bodyForAgent: bodyText,
     },
+    access: {
+      commands: { authorized: authorization.commandAccess.authorized },
+    },
     media: stagedMedia,
     extra: { Service: message.service },
   });
