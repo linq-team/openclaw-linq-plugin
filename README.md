@@ -118,6 +118,8 @@ Linq operates the messaging endpoint and can process content. iMessage transport
 
 ## Development and verification
 
+See [CONTRIBUTING.md](./CONTRIBUTING.md) to set up, test and send a change. GitHub runs these checks on every pull request.
+
 `npm run check` typechecks, runs unit/HTTP fixtures, builds, and exercises the released host loader, registered runtime, SQLite queue and sender policies in independent processes. `test/integration.mjs` deliberately exits after durable ACK and verifies recovery/replay in a new process. It uses private temporary state and fixture credentials, not your Gateway.
 
 `test/gateway-integration.mjs` starts the actual Gateway with an isolated config and a deterministic model/provider fixture. It covers signed delivery, replay, sender denial, photos, links, attachment outages, failed sends, a Gateway crash during a send, message order, commands on an open account, separate conversations, inherited account policy and pairing. Pass part of a scenario name to run only that one, for example `node test/gateway-integration.mjs pairing`. This is synthetic pipeline proof, not real provider or handset delivery.
