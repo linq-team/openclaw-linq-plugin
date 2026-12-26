@@ -127,10 +127,6 @@ const fixture = createServer(async (req, res) => {
     modelRequests.push({
       marker,
       text: messages.map((m) => textOf(m.content)).join("\n"),
-      user: messages
-        .filter((m) => m.role === "user")
-        .map((m) => textOf(m.content))
-        .join("\n"),
     });
     modelImages += messages
       .flatMap((m) => (Array.isArray(m.content) ? m.content : []))
@@ -517,14 +513,17 @@ const scenarios = {
       !sentTo("open-stranger").some(isStatus),
       "a stranger's command gets no status",
     );
-    const calls = () =>
-      modelRequests.filter((request) => request.user.includes("/status")).length;
-    const before = calls();
-    await post("open-member", "/status", { ...open, from: members.commands });
+    const member = { ...open, from: members.commands };
+    await post("open-member", "/status", member);
     await waitFor("the /status answer", () =>
       sentTo("open-member").some(isStatus),
     );
-    assert.equal(calls(), before, "a command does not reach the model");
+    await ask("open-member", "after", member);
+    assert.equal(
+      sentTo("open-member").length,
+      2,
+      "the model does not answer a command as well",
+    );
   },
   async "people and accounts do not share a conversation"() {
     const secret = marker("secret");
