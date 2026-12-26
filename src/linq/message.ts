@@ -18,8 +18,7 @@ export function toLinqOutboundDeliveryResult(
     results: [
       {
         channel: CHANNEL_ID,
-        messageId:
-          result.messageId === "unknown" ? undefined : result.messageId,
+        messageId: result.messageId,
         chatId: result.chatId,
         conversationId: result.chatId,
         meta: {
@@ -75,7 +74,19 @@ export const linqMessageAdapter = defineChannelMessageAdapter({
       media: true,
       replyTo: true,
       messageSendingHooks: true,
+      reconcileUnknownSend: true,
     },
+    // Makes OpenClaw pass `deliveryQueueId` on the first send, so a later replay of the same
+    // reply carries the same idempotency key and Linq returns the original message.
+    automaticUnknownSendReconciliation: true,
+    reconcileUnknownSendKinds: { text: true, media: true },
+    reconcileUnknownSend: (ctx) =>
+      ctx.payloads.length === 1
+        ? { status: "not_sent" }
+        : {
+            status: "unresolved",
+            error: "a batch has no stable idempotency key",
+          },
   },
   send: {
     text: async (ctx) => {

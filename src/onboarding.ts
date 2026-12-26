@@ -15,21 +15,33 @@ import {
   runSingleChannelSecretStep,
 } from "openclaw/plugin-sdk/setup";
 import {
+  findLinqAccountKey,
+  canSeveralPeopleMessage,
   listLinqAccountIds,
   resolveDefaultLinqAccountId,
   resolveLinqAccountForStatus,
+  resolveOwnLinqConfig,
 } from "./linq/accounts.js";
 import { probeLinq } from "./linq/probe.js";
+import { DEFAULT_LINQ_WEBHOOK_PATH } from "./linq/onboarding-ingress.js";
 import { configureLinqWebhookOnboarding } from "./linq/onboarding-webhook.js";
 
 const channel = "linq" as const;
+
+const accountKey = (cfg: OpenClawConfig, accountId: string) =>
+  findLinqAccountKey(cfg, accountId) ?? accountId;
+
+/** True when this account's settings live at the top level rather than under `accounts`. */
+const isTopLevelAccount = (cfg: OpenClawConfig, accountId: string) =>
+  accountId === DEFAULT_ACCOUNT_ID && !findLinqAccountKey(cfg, accountId);
 
 function setLinqAccountPatch(
   cfg: OpenClawConfig,
   accountId: string,
   patch: Record<string, unknown>,
 ): OpenClawConfig {
-  if (accountId === DEFAULT_ACCOUNT_ID) {
+  const key = accountKey(cfg, accountId);
+  if (isTopLevelAccount(cfg, accountId)) {
     return {
       ...cfg,
       channels: {
@@ -50,8 +62,8 @@ function setLinqAccountPatch(
         enabled: true,
         accounts: {
           ...cfg.channels?.linq?.accounts,
-          [accountId]: {
-            ...cfg.channels?.linq?.accounts?.[accountId],
+          [key]: {
+            ...cfg.channels?.linq?.accounts?.[key],
             ...patch,
           },
         },
@@ -72,7 +84,8 @@ function clearLinqAccountFields(
     }
     return next;
   };
-  if (accountId === DEFAULT_ACCOUNT_ID) {
+  const key = accountKey(cfg, accountId);
+  if (isTopLevelAccount(cfg, accountId)) {
     return {
       ...cfg,
       channels: {
@@ -89,27 +102,72 @@ function clearLinqAccountFields(
         ...cfg.channels?.linq,
         accounts: {
           ...cfg.channels?.linq?.accounts,
-          [accountId]: clear(cfg.channels?.linq?.accounts?.[accountId]),
+          [key]: clear(cfg.channels?.linq?.accounts?.[key]),
         },
       },
     },
   };
 }
 
-function setLinqDmPolicy(cfg: OpenClawConfig, dmPolicy: DmPolicy) {
+const isWildcard = (entry: string | number) => String(entry).trim() === "*";
+
+function setLinqDmPolicy(
+  cfg: OpenClawConfig,
+  dmPolicy: DmPolicy,
+  accountId = resolveDefaultLinqAccountId(cfg),
+): OpenClawConfig {
+  const current =
+    resolveLinqAccountForStatus({ cfg, accountId }).config.allowFrom ?? [];
+  // "*" admits everyone under any policy, so it must go when the account stops being open.
   const allowFrom =
     dmPolicy === "open"
-      ? addWildcardAllowFrom(cfg.channels?.linq?.allowFrom)
-      : undefined;
+      ? addWildcardAllowFrom(current)
+      : current.some(isWildcard)
+        ? current.filter((entry) => !isWildcard(entry))
+        : undefined;
+  return setLinqAccountPatch(cfg, accountId, {
+    dmPolicy,
+    ...(allowFrom ? { allowFrom } : {}),
+  });
+}
+
+function linqDmPolicyKeys(cfg: OpenClawConfig, accountId?: string) {
+  const id = accountId ?? resolveDefaultLinqAccountId(cfg);
+  const prefix = isTopLevelAccount(cfg, id)
+    ? "channels.linq"
+    : `channels.linq.accounts.${accountKey(cfg, id)}`;
+  return {
+    policyKey: `${prefix}.dmPolicy`,
+    allowFromKey: `${prefix}.allowFrom`,
+  };
+}
+
+/** OpenClaw puts every direct message into one shared conversation unless told otherwise. */
+async function promptSeparateConversations(
+  cfg: OpenClawConfig,
+  accountId: string,
+  prompter: WizardPrompter,
+): Promise<OpenClawConfig> {
+  if (cfg.session?.dmScope) return cfg;
+  await prompter.note(
+    [
+      "By default OpenClaw keeps all direct messages in one conversation.",
+      "If several people text this number, the agent can repeat what one person said to another.",
+      "Separate conversations apply to every OpenClaw channel, not only Linq.",
+    ].join("\n"),
+    "Direct message conversations",
+  );
+  const separate = await prompter.confirm({
+    message: "Keep a separate conversation for each person?",
+    initialValue: canSeveralPeopleMessage(
+      resolveLinqAccountForStatus({ cfg, accountId }).config,
+    ),
+  });
   return {
     ...cfg,
-    channels: {
-      ...cfg.channels,
-      linq: {
-        ...cfg.channels?.linq,
-        dmPolicy,
-        ...(allowFrom ? { allowFrom } : {}),
-      },
+    session: {
+      ...cfg.session,
+      dmScope: separate ? "per-account-channel-peer" : "main",
     },
   };
 }
@@ -189,8 +247,11 @@ const dmPolicy: ChannelOnboardingDmPolicy = {
   channel,
   policyKey: "channels.linq.dmPolicy",
   allowFromKey: "channels.linq.allowFrom",
-  getCurrent: (cfg) => cfg.channels?.linq?.dmPolicy ?? "pairing",
-  setPolicy: (cfg, policy) => setLinqDmPolicy(cfg, policy),
+  resolveConfigKeys: linqDmPolicyKeys,
+  getCurrent: (cfg, accountId) =>
+    resolveLinqAccountForStatus({ cfg, accountId }).config.dmPolicy ??
+    "pairing",
+  setPolicy: setLinqDmPolicy,
 };
 
 export const linqOnboardingAdapter: ChannelOnboardingAdapter = {
@@ -318,28 +379,30 @@ export const linqOnboardingAdapter: ChannelOnboardingAdapter = {
           "Linq setup cannot resolve the selected API token reference",
         );
     }
-    const previousFromPhone = accountAfterToken.fromPhone;
+    // A new named account inherits top-level settings, but the top-level webhook is not its own.
+    const own = resolveOwnLinqConfig(next, linqAccountId);
+    const previousFromPhone = own.fromPhone?.trim() || undefined;
     const fromPhone = await selectLinqPhone({
       prompter,
       token: tokenForSetup,
-      existingPhone: accountAfterToken.fromPhone,
+      existingPhone: previousFromPhone,
     });
 
     next = setLinqAccountPatch(next, linqAccountId, { fromPhone });
 
     // --- Public webhook ingress ---
-    const accountBeforeWebhook = resolveLinqAccountForStatus({
-      cfg: next,
-      accountId: linqAccountId,
-    });
     const webhookResult = await configureLinqWebhookOnboarding({
       prompter,
       token: tokenForSetup,
       fromPhone,
       previousFromPhone,
-      existingWebhookUrl: accountBeforeWebhook.config.webhookUrl,
-      existingWebhookPath: accountBeforeWebhook.config.webhookPath,
-      hasWebhookSecret: Boolean(accountBeforeWebhook.config.webhookSecret),
+      existingWebhookUrl: own.webhookUrl,
+      existingWebhookPath:
+        own.webhookPath ??
+        (linqAccountId === DEFAULT_ACCOUNT_ID
+          ? undefined
+          : `${DEFAULT_LINQ_WEBHOOK_PATH}-${linqAccountId}`),
+      hasWebhookSecret: Boolean(own.webhookSecret),
       gatewayPort: resolveGatewayPort(next),
       beforePersistentEffect,
     });
@@ -364,10 +427,21 @@ export const linqOnboardingAdapter: ChannelOnboardingAdapter = {
         "webhookUrl",
         "webhookSecret",
       ]);
+    } else if (previousFromPhone) {
+      // The old number's webhook is still active, so keep the settings that belong to it.
+      next = setLinqAccountPatch(next, linqAccountId, {
+        fromPhone: previousFromPhone,
+      });
     }
 
-    if (!next.channels?.linq?.dmPolicy) {
+    if (
+      !resolveLinqAccountForStatus({ cfg: next, accountId: linqAccountId })
+        .config.dmPolicy
+    ) {
       next = setLinqAccountPatch(next, linqAccountId, { dmPolicy: "pairing" });
+    }
+    if (webhookResult.mode === "inbound") {
+      next = await promptSeparateConversations(next, linqAccountId, prompter);
     }
 
     return { cfg: next, accountId: linqAccountId };

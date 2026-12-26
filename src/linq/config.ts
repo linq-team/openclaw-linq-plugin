@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { buildJsonChannelConfigSchema } from "openclaw/plugin-sdk/channel-config-schema";
+import { normalizeAccountId } from "openclaw/plugin-sdk/core";
 
 const e164PhoneSchema = z
   .string()
@@ -23,6 +24,8 @@ const secretRefSchema = z
   })
   .strict();
 
+// No defaults here: OpenClaw would write them into every named account, where they would
+// replace the top-level value the account should inherit. The code applies them instead.
 export const LinqAccountConfigSchema: z.ZodType<Record<string, unknown>> =
   z.lazy(() =>
     z
@@ -34,13 +37,12 @@ export const LinqAccountConfigSchema: z.ZodType<Record<string, unknown>> =
         fromPhone: e164PhoneSchema.optional(),
         dmPolicy: z
           .enum(["pairing", "allowlist", "open", "disabled"])
-          .default("pairing")
           .optional(),
         allowFrom: z.array(allowFromEntrySchema).optional(),
         inboundEnabled: z.boolean().optional(),
         webhookUrl: publicWebhookUrlSchema.optional(),
         webhookSecret: z.union([z.string().min(1), secretRefSchema]).optional(),
-        webhookPath: webhookPathSchema.default("/linq-webhook").optional(),
+        webhookPath: webhookPathSchema.optional(),
         webhookHost: z.string().min(1).optional(),
         accounts: z.record(z.string(), LinqAccountConfigSchema).optional(),
         defaultAccount: z.string().min(1).optional(),
@@ -53,6 +55,16 @@ export const LinqAccountConfigSchema: z.ZodType<Record<string, unknown>> =
             code: z.ZodIssueCode.custom,
             message: "configure only one of apiToken or tokenFile",
             path: ["apiToken"],
+          });
+        }
+        const accountIds = Object.keys(value.accounts ?? {}).map((id) =>
+          normalizeAccountId(id),
+        );
+        if (new Set(accountIds).size !== accountIds.length) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            message: "account ids must differ by more than letter case",
+            path: ["accounts"],
           });
         }
       }),
@@ -70,13 +82,12 @@ const linqAccountJsonSchemaProperties = {
   fromPhone: { type: "string", pattern: "^\\+[1-9]\\d{6,14}$" },
   dmPolicy: {
     enum: ["pairing", "allowlist", "open", "disabled"],
-    default: "pairing",
   },
   allowFrom: {
     type: "array",
     items: { anyOf: [{ type: "string" }, { type: "number" }] },
   },
-  inboundEnabled: { type: "boolean", default: true },
+  inboundEnabled: { type: "boolean" },
   webhookUrl: { type: "string", format: "uri", pattern: "^https://" },
   webhookSecret: {
     anyOf: [{ type: "string", minLength: 1 }, { $ref: "#/$defs/secretRef" }],
@@ -84,7 +95,6 @@ const linqAccountJsonSchemaProperties = {
   webhookPath: {
     type: "string",
     pattern: "^/[A-Za-z0-9/_-]+$",
-    default: "/linq-webhook",
   },
   webhookHost: { type: "string", minLength: 1 },
   accounts: { type: "object", additionalProperties: { $ref: "#" } },

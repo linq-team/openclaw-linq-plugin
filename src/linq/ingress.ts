@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { ChannelIngressContextBinding } from "openclaw/plugin-sdk/channel-ingress-runtime";
 import { createChannelPairingChallengeIssuer } from "openclaw/plugin-sdk/channel-pairing";
 import type {
@@ -75,6 +76,9 @@ export async function authorizeLinqSender(params: {
   });
 }
 
+/** Senders whose pairing code never reached them; OpenClaw only sends a code once. */
+const undeliveredChallenges = new Set<string>();
+
 export async function issueLinqPairingChallenge(params: {
   account: ResolvedLinqAccount;
   channelRuntime: LinqChannelRuntime;
@@ -82,6 +86,7 @@ export async function issueLinqPairingChallenge(params: {
   chatId: string;
   log?: LinqLog;
 }): Promise<void> {
+  const senderKey = JSON.stringify([params.account.accountId, params.sender]);
   // OpenClaw 2026.7.1+ forwards accountId to pairing hooks; older hosts ignore it.
   const pairingIssuerOptions: Parameters<
     typeof createChannelPairingChallengeIssuer
@@ -90,12 +95,18 @@ export async function issueLinqPairingChallenge(params: {
   } = {
     channel: CHANNEL_ID,
     accountId: params.account.accountId,
-    upsertPairingRequest: async (input) =>
-      await params.channelRuntime.pairing.upsertPairingRequest({
-        channel: CHANNEL_ID,
-        accountId: params.account.accountId,
-        ...input,
-      }),
+    upsertPairingRequest: async (input) => {
+      const request =
+        await params.channelRuntime.pairing.upsertPairingRequest({
+          channel: CHANNEL_ID,
+          accountId: params.account.accountId,
+          ...input,
+        });
+      // No code means OpenClaw's limit on open requests was reached.
+      return request.code && undeliveredChallenges.has(senderKey)
+        ? { ...request, created: true }
+        : request;
+    },
   };
   const issueChallenge =
     createChannelPairingChallengeIssuer(pairingIssuerOptions);
@@ -107,12 +118,16 @@ export async function issueLinqPairingChallenge(params: {
     sendPairingReply: async (text) => {
       await sendMessageLinq(`linq:chat:${params.chatId}`, text, {
         account: params.account,
+        idempotencyKey:
+          "pairing:" + createHash("sha256").update(text).digest("hex"),
       });
+      undeliveredChallenges.delete(senderKey);
     },
     onCreated: () => {
       params.log?.info?.(`linq pairing request created for ${params.sender}`);
     },
     onReplyError: (err) => {
+      undeliveredChallenges.add(senderKey);
       params.log?.warn?.(
         `linq pairing reply failed for ${params.sender}: ${String(err)}`,
       );

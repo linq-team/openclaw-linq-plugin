@@ -22,6 +22,7 @@ const MediaFetchError = vi.hoisted(
 );
 vi.mock("openclaw/plugin-sdk/media-runtime", () => ({
   MediaFetchError,
+  getAgentScopedMediaLocalRoots: () => ["/agent/media"],
   saveRemoteMedia: saveMedia,
 }));
 vi.mock("./send.js", () => ({
@@ -74,6 +75,114 @@ function fixture(allowed = true) {
 }
 beforeEach(() => vi.clearAllMocks());
 describe("inbound binding", () => {
+  const deliver = async (
+    value: unknown,
+    rt = fixture().rt,
+    extra: Record<string, unknown> = {},
+  ) => {
+    await dispatchLinqInboundEvent({
+      cfg,
+      account: resolveLinqAccount({ cfg }),
+      message: normalizeLinqMessageReceivedData(value)!,
+      channelRuntime: rt as never,
+      ...extra,
+    });
+    return rt;
+  };
+  const body = (rt: ReturnType<typeof fixture>["rt"]) =>
+    (rt.inbound.buildContext.mock.calls as any)[0][0].message.bodyForAgent;
+
+  it("passes links to the agent once and in order", async () => {
+    const link = { type: "link", value: "https://example.com/a" };
+    expect(body(await deliver({ ...data, parts: [link] }))).toBe(link.value);
+    expect(
+      body(
+        await deliver({
+          ...data,
+          parts: [{ type: "text", value: "see" }, link],
+        }),
+      ),
+    ).toBe("see\nhttps://example.com/a");
+    expect(
+      body(
+        await deliver({
+          ...data,
+          parts: [{ type: "text", value: "see " + link.value }, link],
+        }),
+      ),
+    ).toBe("see " + link.value);
+  });
+
+  it("says why a message was ignored", async () => {
+    const info = vi.fn();
+    for (const patch of [
+      { sender_handle: { handle: "first.last@outlook.com" } },
+      { chat: { ...data.chat, owner_handle: { handle: "+15555550999" } } },
+      { parts: [{ type: "unknown" }] },
+    ])
+      await deliver({ ...data, ...patch }, undefined, { log: { info } });
+    expect(info.mock.calls.map(([line]) => line)).toEqual([
+      expect.stringContaining("not a phone number"),
+      expect.stringContaining("different number"),
+      expect.stringContaining("no text, link or attachment"),
+    ]);
+    expect(JSON.stringify(info.mock.calls)).not.toMatch(/outlook|\+1555/);
+  });
+
+  it("repeats the same keys when a replayed message sends its replies again", async () => {
+    const keys: string[] = [];
+    for (let run = 0; run < 2; run++) {
+      const rt = await deliver(data);
+      const { delivery } = (rt.inbound.dispatch.mock.calls as any)[0][0];
+      send.mockClear();
+      await delivery.deliver({ text: "one", replyToId: "m0" });
+      await delivery.deliver({ text: "two", mediaUrl: "/agent/media/a.png" });
+      expect((send.mock.calls as any)[0][2]).toMatchObject({
+        replyToMessageId: "m0",
+      });
+      expect((send.mock.calls as any)[1][2]).toMatchObject({
+        mediaUrl: "/agent/media/a.png",
+        mediaLocalRoots: ["/agent/media"],
+      });
+      keys.push(
+        (send.mock.calls as any).map((c: any) => c[2].idempotencyKey).join(),
+      );
+    }
+    expect(keys).toEqual(["reply:m1:0,reply:m1:1", "reply:m1:0,reply:m1:1"]);
+  });
+
+  it("does not download a saved attachment again while another one is retried", async () => {
+    const part = (name: string) => ({
+      type: "media",
+      url: "https://example.com/" + name,
+      mime_type: "image/png",
+    });
+    const event = { ...data, id: "retry", parts: [part("ok"), part("bad")] };
+    // Any file that exists stands in for the saved attachment.
+    saveMedia.mockImplementation((async ({ url }: { url: string }) => {
+      if (url.endsWith("bad")) throw new Error("HTTP 503");
+      return { path: import.meta.filename, contentType: "image/png" };
+    }) as never);
+    const rt = fixture().rt;
+    for (let attempts = 0; attempts < 5; attempts++)
+      await expect(
+        deliver(event, rt, { previousAttempts: attempts }),
+      ).rejects.toThrow(/will retry/);
+    await deliver(event, rt, { previousAttempts: 5 });
+    const urls = (saveMedia.mock.calls as any).map((c: any) => c[0].url);
+    expect(urls.filter((url: string) => url.endsWith("ok"))).toHaveLength(1);
+    expect(urls.filter((url: string) => url.endsWith("bad"))).toHaveLength(6);
+    expect(rt.inbound.buildContext).toHaveBeenCalledWith(
+      expect.objectContaining({
+        media: [{ path: import.meta.filename, contentType: "image/png" }],
+      }),
+    );
+    saveMedia.mockImplementation(async () => ({
+      path: "/fixture/photo.png",
+      contentType: "image/png",
+    }));
+  });
+
   it("passes the host's command decision to the turn", async () => {
     for (const authorized of [true, false]) {
       const { rt, authorization } = fixture();

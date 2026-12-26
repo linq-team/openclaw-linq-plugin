@@ -1,5 +1,5 @@
-import { describe, expect, it } from "vitest";
-import { toLinqOutboundDeliveryResult } from "./message.js";
+import { describe, expect, it, vi } from "vitest";
+import { linqMessageAdapter, toLinqOutboundDeliveryResult } from "./message.js";
 
 describe("Linq delivery receipts", () => {
   it("preserves provider message and conversation identity", () => {
@@ -27,19 +27,31 @@ describe("Linq delivery receipts", () => {
     });
   });
 
-  it("does not record the legacy unknown sentinel as a platform message id", () => {
-    const result = toLinqOutboundDeliveryResult(
-      {
-        messageId: "unknown",
-        chatId: "chat_1",
-        target: "linq:+15551234567",
-      },
-      "text",
+  it("sends with a key a replay repeats, and allows a replay only then", async () => {
+    const fetcher = vi.fn(async () =>
+      Response.json({ message: { id: "m1" }, chat_id: "c1" }),
     );
+    vi.stubGlobal("fetch", fetcher);
+    const send = () =>
+      linqMessageAdapter.send!.text!({
+        cfg: { channels: { linq: { apiToken: "fixture" } } },
+        to: "linq:chat:c1",
+        text: "hello",
+        deliveryQueueId: "queue-1",
+        deliveryPartIndex: 1,
+      } as never);
+    await send();
+    await send();
+    const keys = fetcher.mock.calls.map(
+      ([, init]: any) => JSON.parse(init.body).message.idempotency_key,
+    );
+    expect(keys).toEqual(["queue-1:1", "queue-1:1"]);
+    vi.unstubAllGlobals();
 
-    expect(result.receipt).toMatchObject({
-      platformMessageIds: [],
-    });
-    expect(result.receipt.platformMessageIds).not.toContain("unknown");
+    const { reconcileUnknownSend } = linqMessageAdapter.durableFinal!;
+    const status = async (payloads: unknown[]) =>
+      (await reconcileUnknownSend!({ payloads } as never))?.status;
+    expect(await status([{ text: "a" }])).toBe("not_sent");
+    expect(await status([{ text: "a" }, { text: "b" }])).toBe("unresolved");
   });
 });

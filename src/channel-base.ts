@@ -9,6 +9,7 @@ import {
   type ChannelPlugin,
 } from "openclaw/plugin-sdk/core";
 import {
+  findLinqAccountKey,
   listLinqAccountIds,
   resolveDefaultLinqAccountId,
   resolveLinqAccountForStatus,
@@ -57,7 +58,7 @@ export function createLinqPluginBase(): ChannelPlugin<
         setAccountEnabledInConfigSection({
           cfg,
           sectionKey: "linq",
-          accountId,
+          accountId: findLinqAccountKey(cfg, accountId) ?? accountId,
           enabled,
           allowTopLevel: true,
         }),
@@ -65,7 +66,7 @@ export function createLinqPluginBase(): ChannelPlugin<
         deleteAccountFromConfigSection({
           cfg,
           sectionKey: "linq",
-          accountId,
+          accountId: findLinqAccountKey(cfg, accountId) ?? accountId,
           clearBaseFields: [
             "apiToken",
             "tokenFile",
@@ -99,17 +100,11 @@ export function createLinqPluginBase(): ChannelPlugin<
       resolveDmPolicy: ({ cfg, accountId, account }) => {
         const resolvedAccountId =
           accountId ?? account.accountId ?? DEFAULT_ACCOUNT_ID;
-        const linqSection = (
-          cfg.channels as Record<string, unknown> | undefined
-        )?.linq as Record<string, unknown> | undefined;
-        const useAccountPath = Boolean(
-          (linqSection?.accounts as Record<string, unknown> | undefined)?.[
-            resolvedAccountId
-          ],
-        );
-        const basePath = useAccountPath
-          ? `channels.linq.accounts.${resolvedAccountId}.`
-          : "channels.linq.";
+        const accountKey = findLinqAccountKey(cfg, resolvedAccountId);
+        const basePath =
+          accountKey === undefined
+            ? "channels.linq."
+            : `channels.linq.accounts.${accountKey}.`;
         return {
           policy: account.config.dmPolicy ?? "pairing",
           allowFrom: account.config.allowFrom ?? [],
@@ -137,7 +132,8 @@ export function createLinqPluginBase(): ChannelPlugin<
         }
         return null;
       },
-      applyAccountConfig: ({ cfg, accountId, input }) => {
+      applyAccountConfig: ({ cfg, accountId: requestedId, input }) => {
+        const accountId = findLinqAccountKey(cfg, requestedId) ?? requestedId;
         const namedConfig = applyAccountNameToChannelSection({
           cfg,
           channelKey: "linq",

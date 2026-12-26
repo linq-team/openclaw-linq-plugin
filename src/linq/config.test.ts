@@ -1,10 +1,15 @@
 import { readFileSync } from "node:fs";
 import { afterEach, describe, expect, it } from "vitest";
 import { LinqChannelConfigSchema, LinqConfigSchema } from "./config.js";
-import { resolveLinqAccount, resolveLinqAccountForStatus } from "./accounts.js";
+import {
+  listLinqAccountIds,
+  resolveLinqAccount,
+  resolveLinqAccountForStatus,
+} from "./accounts.js";
+import { parseLinqTarget } from "./targets.js";
 
 describe("LinqConfigSchema", () => {
-  it("accepts supported SecretRef-backed credentials and applies pairing dmPolicy by default", () => {
+  it("accepts supported SecretRef-backed credentials and writes no defaults", () => {
     const parsed = LinqConfigSchema.safeParse({
       apiToken: { source: "env", id: "LINQ_API_TOKEN" },
       webhookSecret: {
@@ -16,7 +21,18 @@ describe("LinqConfigSchema", () => {
     });
 
     expect(parsed.success).toBe(true);
-    expect(parsed.data?.dmPolicy).toBe("pairing");
+    // A default here would replace the value a named account inherits.
+    expect(parsed.data).not.toHaveProperty("dmPolicy");
+    expect(parsed.data).not.toHaveProperty("webhookPath");
+  });
+
+  it("rejects account ids that differ only by letter case", () => {
+    const accounts = (...ids: string[]) =>
+      LinqConfigSchema.safeParse({
+        accounts: Object.fromEntries(ids.map((id) => [id, {}])),
+      }).success;
+    expect(accounts("Work", "work")).toBe(false);
+    expect(accounts("Work", "home")).toBe(true);
   });
 
   it("rejects unsupported SecretRef sources and extra config knobs", () => {
@@ -64,7 +80,7 @@ describe("LinqConfigSchema", () => {
         apiToken: "token",
         fromPhone: "+15556667777",
       }),
-    ).toMatchObject({ success: true, data: { dmPolicy: "pairing" } });
+    ).toMatchObject({ success: true });
     expect(
       LinqChannelConfigSchema.runtime?.safeParse({
         apiToken: "token",
@@ -117,13 +133,91 @@ describe("LinqConfigSchema", () => {
     const expectedWebhookPath = {
       type: "string",
       pattern: "^/[A-Za-z0-9/_-]+$",
-      default: "/linq-webhook",
     };
     for (const schema of [manifest.channelConfigs.linq.schema]) {
       expect(schema.properties.accounts).toEqual(expectedAccounts);
       expect(schema.properties.webhookUrl).toEqual(expectedWebhookUrl);
       expect(schema.properties.webhookPath).toEqual(expectedWebhookPath);
     }
+  });
+});
+
+describe("named accounts", () => {
+  const base = { apiToken: "base-token", fromPhone: "+15555550101" };
+  it("finds an account whatever its letter case", () => {
+    const cfg = {
+      channels: {
+        linq: {
+          ...base,
+          dmPolicy: "open",
+          accounts: {
+            Work: {
+              apiToken: "work-token",
+              fromPhone: "+15555550103",
+              dmPolicy: "allowlist",
+            },
+          },
+        },
+      },
+    } as never;
+    expect(listLinqAccountIds(cfg)).toEqual(["default", "work"]);
+    for (const accountId of ["work", "Work"])
+      expect(resolveLinqAccount({ cfg, accountId })).toMatchObject({
+        accountId: "work",
+        token: "work-token",
+        fromPhone: "+15555550103",
+        config: { dmPolicy: "allowlist" },
+      });
+    expect(parseLinqTarget("linq:Work:+15555550102").accountId).toBe("work");
+  });
+
+  it("keeps a top-level number running when accounts are added, unless they use it", () => {
+    const ids = (accounts: unknown) =>
+      listLinqAccountIds({
+        channels: { linq: { ...base, accounts } },
+      } as never);
+    expect(ids({ work: { fromPhone: "+15555550103" } })).toEqual([
+      "default",
+      "work",
+    ]);
+    expect(ids({ work: {} })).toEqual(["work"]);
+    expect(ids({ work: { fromPhone: base.fromPhone } })).toEqual(["work"]);
+    expect(ids({ Default: { fromPhone: "+15555550103" } })).toEqual([
+      "default",
+    ]);
+  });
+
+  it("does not inherit public access when the account has its own policy", () => {
+    const allowFrom = (account: unknown) =>
+      resolveLinqAccount({
+        cfg: {
+          channels: {
+            linq: {
+              ...base,
+              dmPolicy: "open",
+              allowFrom: ["+15555550102", "*"],
+              accounts: { work: account },
+            },
+          },
+        } as never,
+        accountId: "work",
+      }).config.allowFrom;
+    expect(allowFrom({ dmPolicy: "pairing" })).toEqual(["+15555550102"]);
+    expect(allowFrom({ dmPolicy: "allowlist", allowFrom: ["*"] })).toEqual([
+      "*",
+    ]);
+    expect(allowFrom({})).toEqual(["+15555550102", "*"]);
+  });
+
+  it("keeps status readable when a token file is missing, but refuses to send", () => {
+    const cfg = {
+      channels: { linq: { tokenFile: "/nonexistent/linq-token" } },
+    } as never;
+    expect(resolveLinqAccountForStatus({ cfg })).toMatchObject({
+      token: "",
+      tokenSource: "none",
+    });
+    expect(() => resolveLinqAccount({ cfg })).toThrow(/could not be read/);
   });
 });
 

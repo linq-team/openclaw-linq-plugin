@@ -26,7 +26,7 @@ verification is claimed on 2026.10.1; the handset proof below uses 2026.10.9.
 
 ## Automated evidence
 
-- Typecheck, 63 tests across 16 files, and compiled build pass.
+- Typecheck, unit tests and compiled build pass.
 - The released host loader verifies runtime registration, cold setup and
   pre-runtime SecretRef discovery/materialization.
 - Signed HTTP admission waits for SQLite persistence; duplicate admission,
@@ -38,6 +38,8 @@ verification is claimed on 2026.10.1; the handset proof below uses 2026.10.9.
   bytes to a deterministic model, and sends automatic replies through the
   durable message adapter to a simulated Linq API. Unsigned requests are
   rejected, and replayed/denied text messages do not invoke the model or send.
+  The same run covers attachment outages, failed sends, a Gateway crash during a
+  send, message order, commands, separate conversations, accounts and pairing.
 - Incoming-media regressions cover download after authorization, bounded HTTPS
   staging, local media facts and failed staging without agent dispatch.
 - Existing fixtures cover outgoing media upload, quoted replies, best-effort

@@ -28,14 +28,39 @@ function listConfiguredAccountIds(cfg: OpenClawConfig): string[] {
   return Object.keys(accounts.accounts).filter(Boolean);
 }
 
+/** The key as written in the config; OpenClaw lowercases account ids everywhere else. */
+export function findLinqAccountKey(
+  cfg: OpenClawConfig,
+  accountId: string,
+): string | undefined {
+  const keys = listConfiguredAccountIds(cfg);
+  return keys.includes(accountId)
+    ? accountId
+    : keys.find((key) => normalizeAccountId(key) === accountId);
+}
+
+/** Adding named accounts must not silently switch off a number configured at the top level. */
+export function isBaseLinqAccountActive(cfg: OpenClawConfig): boolean {
+  const base = cfg.channels?.linq as LinqAccountConfig | undefined;
+  const named = Object.values(base?.accounts ?? {});
+  if (!named.length) return true;
+  if (findLinqAccountKey(cfg, DEFAULT_ACCOUNT_ID)) return false;
+  return Boolean(
+    base?.fromPhone &&
+      (base.apiToken || base.tokenFile || process.env.LINQ_API_TOKEN?.trim()) &&
+      // An account without its own number is using the top-level one.
+      named.every(
+        (account) => account?.fromPhone && account.fromPhone !== base.fromPhone,
+      ),
+  );
+}
+
 export function listLinqAccountIds(cfg: OpenClawConfig): string[] {
-  const linqSection = (cfg.channels as Record<string, unknown> | undefined)
-    ?.linq as LinqAccountConfig | undefined;
-  const ids = listConfiguredAccountIds(cfg);
-  if (ids.length === 0) {
-    return [DEFAULT_ACCOUNT_ID];
-  }
-  return ids.toSorted((a, b) => a.localeCompare(b));
+  const ids = new Set(
+    listConfiguredAccountIds(cfg).map((id) => normalizeAccountId(id)),
+  );
+  if (isBaseLinqAccountActive(cfg)) ids.add(DEFAULT_ACCOUNT_ID);
+  return [...ids].toSorted((a, b) => a.localeCompare(b));
 }
 
 export function resolveDefaultLinqAccountId(cfg: OpenClawConfig): string {
@@ -64,7 +89,31 @@ function resolveAccountConfig(
   if (!linqSection?.accounts || typeof linqSection.accounts !== "object") {
     return undefined;
   }
-  return linqSection.accounts[accountId];
+  const key = findLinqAccountKey(cfg, accountId);
+  return key === undefined ? undefined : linqSection.accounts[key];
+}
+
+/** The settings written for this account itself, without anything inherited from the top level. */
+export function resolveOwnLinqConfig(
+  cfg: OpenClawConfig,
+  accountId: string,
+): LinqAccountConfig {
+  const own = resolveAccountConfig(cfg, accountId);
+  if (own || accountId !== DEFAULT_ACCOUNT_ID) return own ?? {};
+  return (cfg.channels?.linq as LinqAccountConfig | undefined) ?? {};
+}
+
+/** Whether more than one person can already reach this account by direct message. */
+export function canSeveralPeopleMessage(config: LinqAccountConfig): boolean {
+  if (config.dmPolicy === "disabled") return false;
+  const allowFrom = (config.allowFrom ?? []).map((entry) =>
+    String(entry).trim(),
+  );
+  return (
+    config.dmPolicy === "open" ||
+    allowFrom.includes("*") ||
+    new Set(allowFrom).size > 1
+  );
 }
 
 function mergeLinqAccountConfig(
@@ -80,6 +129,11 @@ function mergeLinqAccountConfig(
     delete base.apiToken;
     delete base.tokenFile;
   }
+  // Opening the top-level number to everyone must not open an account with its own policy.
+  if (account.dmPolicy !== undefined && account.dmPolicy !== "open")
+    base.allowFrom = base.allowFrom?.filter(
+      (entry) => String(entry).trim() !== "*",
+    );
   return { ...base, ...account };
 }
 
@@ -183,6 +237,8 @@ function resolveTokenForStatus(
     if (isUnresolvedSecretRefError(err)) {
       return { token: "", source: "secretRef" };
     }
+    // Status must stay readable when the token file is missing; sending still fails.
+    if (merged.tokenFile) return { token: "", source: "none" };
     throw err;
   }
 }

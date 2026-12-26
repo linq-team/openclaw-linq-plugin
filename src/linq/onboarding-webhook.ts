@@ -80,6 +80,11 @@ async function setupLinqWebhookSubscription(params: {
   if (!token.trim()) {
     return { state: "error", detail: "API token is unavailable." };
   }
+  // A stored secret only matches the subscription it came with.
+  const secretMatches =
+    hasWebhookSecret &&
+    (!previousFromPhone || previousFromPhone === fromPhone) &&
+    (!previousWebhookUrl || previousWebhookUrl === webhookUrl);
   let clearSigningSecret = false;
   try {
     const subscriptions = await listLinqWebhookSubscriptions(token);
@@ -93,7 +98,7 @@ async function setupLinqWebhookSubscription(params: {
         `Found Linq webhook subscription ${existing.id} for ${webhookUrl}.`,
         "Linq webhook",
       );
-      if (hasWebhookSecret) {
+      if (secretMatches) {
         return {
           state: "ready",
           detail: "Reused existing subscription.",
@@ -115,6 +120,7 @@ async function setupLinqWebhookSubscription(params: {
           detail:
             "Existing subscription has no locally configured signing secret.",
           subscription: existing,
+          ...(hasWebhookSecret ? { clearSigningSecret: true } : {}),
         };
       }
       await guardPersistentEffect(params.beforePersistentEffect);
@@ -133,7 +139,7 @@ async function setupLinqWebhookSubscription(params: {
     });
     if (replaceable.length > 0) {
       const replace = await prompter.confirm({
-        message: `Replace ${replaceable.length} stale Linq webhook subscription${replaceable.length === 1 ? "" : "s"} before creating the current one?`,
+        message: `Replace ${replaceable.length} stale Linq webhook subscription${replaceable.length === 1 ? "" : "s"}?`,
         initialValue: true,
       });
       if (!replace) {
@@ -143,7 +149,9 @@ async function setupLinqWebhookSubscription(params: {
             "A stale subscription was left in place and the current target was not created.",
         };
       }
-      for (const subscription of replaceable) {
+    }
+    const removeStale = async (stale: LinqWebhookSubscription[]) => {
+      for (const subscription of stale) {
         await guardPersistentEffect(params.beforePersistentEffect);
         await deleteLinqWebhookSubscription({
           token,
@@ -153,7 +161,7 @@ async function setupLinqWebhookSubscription(params: {
           clearSigningSecret = true;
         }
       }
-    }
+    };
 
     const create = await prompter.confirm({
       message: "Create Linq webhook subscription for inbound messages?",
@@ -166,6 +174,11 @@ async function setupLinqWebhookSubscription(params: {
         ...(clearSigningSecret ? { clearSigningSecret: true } : {}),
       };
     }
+    // Linq allows one subscription per URL, so only those using the same URL must go first.
+    // Removing the others afterwards keeps messages arriving if creation fails.
+    await removeStale(
+      replaceable.filter((entry) => entry.target_url === webhookUrl),
+    );
     await guardPersistentEffect(params.beforePersistentEffect);
     const subscription = await createLinqWebhookSubscription({
       token,
@@ -176,6 +189,17 @@ async function setupLinqWebhookSubscription(params: {
       `Created Linq webhook subscription ${subscription.id}.`,
       "Linq webhook",
     );
+    try {
+      await removeStale(
+        replaceable.filter((entry) => entry.target_url !== webhookUrl),
+      );
+    } catch (err) {
+      if (err instanceof PersistentEffectGuardError) throw err;
+      await prompter.note(
+        `The new subscription works, but an old one could not be removed. Delete it in Linq: ${String(err)}`,
+        "Linq webhook cleanup",
+      );
+    }
     const signingSecret = subscription.signing_secret?.trim();
     if (!signingSecret) {
       return {
@@ -426,6 +450,26 @@ async function noteLinqWebhookSummary(params: {
   );
 }
 
+async function notePreserved(
+  params: {
+    prompter: WizardPrompter;
+    gatewayPort: number;
+    existingWebhookUrl?: string;
+  },
+  webhookPath: string,
+  detail: string,
+): Promise<void> {
+  await params.prompter.note(
+    [
+      `Local route: ${buildLocalWebhookUrl(params.gatewayPort, webhookPath)}`,
+      `Public target: ${params.existingWebhookUrl?.trim() || "unknown"}`,
+      "Inbound readiness: EXISTING CONFIGURATION PRESERVED",
+      detail,
+    ].join("\n"),
+    "Linq setup summary",
+  );
+}
+
 export async function configureLinqWebhookOnboarding(params: {
   prompter: WizardPrompter;
   token: string;
@@ -467,19 +511,12 @@ export async function configureLinqWebhookOnboarding(params: {
       prompter: params.prompter,
       token: params.token,
       webhookUrl: previousWebhookUrl,
-      fromPhone: params.fromPhone,
+      // The active subscription belongs to the number that was configured before this run.
+      fromPhone: params.previousFromPhone ?? params.fromPhone,
       beforePersistentEffect: params.beforePersistentEffect,
     });
     if (!outbound.disabled) {
-      await params.prompter.note(
-        [
-          `Local route: ${buildLocalWebhookUrl(params.gatewayPort, existingWebhookPath)}`,
-          `Public target: ${previousWebhookUrl ?? "unknown"}`,
-          "Inbound readiness: EXISTING CONFIGURATION PRESERVED",
-          outbound.detail,
-        ].join("\n"),
-        "Linq setup summary",
-      );
+      await notePreserved(params, existingWebhookPath, outbound.detail);
       return { mode: "preserved" };
     }
     await noteLinqWebhookSummary({
@@ -511,6 +548,15 @@ export async function configureLinqWebhookOnboarding(params: {
     hasWebhookSecret: params.hasWebhookSecret,
     beforePersistentEffect: params.beforePersistentEffect,
   });
+  if (
+    previousWebhookUrl &&
+    !subscriptionResult.subscription &&
+    !subscriptionResult.clearSigningSecret
+  ) {
+    // Nothing changed at Linq, so the saved settings still describe what is running.
+    await notePreserved(params, existingWebhookPath, subscriptionResult.detail);
+    return { mode: "preserved" };
+  }
   await noteLinqWebhookSummary({
     prompter: params.prompter,
     localUrl: localWebhookUrl,

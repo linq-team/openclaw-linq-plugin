@@ -235,6 +235,34 @@ if (!stage) {
         console.log(
           "PASS SQLite restart recovery and completed replay suppression",
         );
+        // Ids sort backwards and the clock stands still, so only arrival order can be right.
+        const order = [];
+        let release;
+        const held = new Promise((resolve) => (release = resolve));
+        const burst = createLinqIngress({
+          queue: rt.state.openChannelIngressQueue({ accountId: "order" }),
+          deliver: async ({ event_id }) => {
+            if (event_id === "first") await held;
+            order.push(event_id);
+          },
+          onError: (error) => console.error(error),
+        });
+        const realNow = Date.now;
+        const frozen = realNow();
+        burst.start();
+        await burst.admit({ ...event, event_id: "first" });
+        Date.now = () => frozen;
+        const ids = ["z", "y", "x", "w"];
+        await Promise.all(
+          ids.map((event_id) => burst.admit({ ...event, event_id })),
+        );
+        Date.now = realNow;
+        release();
+        for (let i = 0; i < 100 && order.length <= ids.length; i++)
+          await new Promise((resolve) => setTimeout(resolve, 100));
+        await burst.stop();
+        assert.deepEqual(order, ["first", ...ids]);
+        console.log("PASS arrival order within one millisecond");
       }
     } else {
       const { authorizeLinqSender } = await import(
@@ -323,6 +351,50 @@ if (!stage) {
         });
         assert.equal(result.commandAccess.authorized, authorized, name);
       }
+      const { linqOnboardingAdapter } = await import(
+        pathToFileURL(path.join(root, "dist/src/onboarding.js"))
+      );
+      for (const accountId of ["default", "sales"]) {
+        let config = {
+          ...cfg,
+          channels: {
+            linq: {
+              ...cfg.channels.linq,
+              accounts: {
+                Sales: { fromPhone: "+15555550103", dmPolicy: "pairing" },
+              },
+            },
+          },
+        };
+        for (const [policy, allowed] of [
+          ["open", true],
+          ["pairing", false],
+          ["open", true],
+          ["allowlist", false],
+        ]) {
+          config = linqOnboardingAdapter.dmPolicy.setPolicy(
+            config,
+            policy,
+            accountId,
+          );
+          for (const id of ["default", "sales"]) {
+            const { senderAccess } = await authorizeLinqSender({
+              cfg: config,
+              account: resolveLinqAccount({ cfg: config, accountId: id }),
+              channelRuntime: rt.channel,
+              sender: stranger,
+              text: "hi",
+            });
+            const expected = id === accountId && allowed;
+            assert.equal(
+              senderAccess.allowed,
+              expected,
+              `${id} after setting ${accountId} to ${policy}`,
+            );
+          }
+        }
+      }
+      console.log("PASS setup closes an open account again, one at a time");
       console.log(
         "PASS actual host command decisions: named senders only, also on open accounts",
       );

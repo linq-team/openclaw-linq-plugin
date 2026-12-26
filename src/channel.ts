@@ -2,10 +2,11 @@ import {
   DEFAULT_ACCOUNT_ID,
   type ChannelPlugin,
 } from "openclaw/plugin-sdk/core";
+import type { OpenClawConfig } from "openclaw/plugin-sdk/channel-core";
 import type { LinqAccountConfig } from "./linq/types.js";
 import type { ResolvedLinqAccount } from "./linq/accounts.js";
 import type { LinqProbe } from "./linq/types.js";
-import { resolveLinqAccount } from "./linq/accounts.js";
+import { findLinqAccountKey, resolveLinqAccount } from "./linq/accounts.js";
 import { probeLinq } from "./linq/probe.js";
 import { sendMessageLinq } from "./linq/send.js";
 import { formatLinqTarget, parseLinqTarget } from "./linq/targets.js";
@@ -50,7 +51,14 @@ export const linqPlugin: ChannelPlugin<ResolvedLinqAccount, LinqProbe> = {
     targetResolver: {
       looksLikeId: (id) => {
         try {
-          return parseLinqTarget(id ?? "").kind !== "group";
+          // A bare word is a contact name to look up, not a chat id.
+          return (
+            parseLinqTarget(id ?? "").kind === "phone" ||
+            /(?:^|:)chat:/u.test(id ?? "") ||
+            /^(?:linq:)?[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/iu.test(
+              id ?? "",
+            )
+          );
         } catch {
           return false;
         }
@@ -185,8 +193,9 @@ export const linqPlugin: ChannelPlugin<ResolvedLinqAccount, LinqProbe> = {
         afterWrite: { mode: "auto" },
         mutate: (draft) => {
           const section = draft.channels?.linq as LinqAccountConfig | undefined;
+          const key = findLinqAccountKey(draft as OpenClawConfig, accountId);
           const target =
-            section?.accounts?.[accountId] ??
+            (key === undefined ? undefined : section?.accounts?.[key]) ??
             (accountId === DEFAULT_ACCOUNT_ID ? section : undefined);
           if (!target) return;
           for (const key of [

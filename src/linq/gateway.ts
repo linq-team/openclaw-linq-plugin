@@ -12,7 +12,7 @@ import {
 import { createRuntimeConfigReader } from "openclaw/plugin-sdk/runtime-config-snapshot";
 import { registerPluginHttpRoute } from "openclaw/plugin-sdk/webhook-ingress";
 import { getLinqRuntime } from "../runtime.js";
-import { resolveLinqAccount } from "./accounts.js";
+import { canSeveralPeopleMessage, resolveLinqAccount } from "./accounts.js";
 import {
   dispatchLinqInboundEvent,
   normalizeLinqMessageReceivedData,
@@ -35,6 +35,9 @@ export function createLinqIngress(params: {
   abortSignal?: AbortSignal;
   onError?: (error: unknown) => void;
 }) {
+  // The queue orders equal timestamps by event id, which would reorder messages that arrive
+  // in the same millisecond.
+  let lastReceivedAt = 0;
   return createChannelIngressMonitor<
     LinqWebhookEvent,
     string,
@@ -56,6 +59,7 @@ export function createLinqIngress(params: {
         new Error("Invalid Linq durable ingress identity or version"),
     },
     retention: "standard",
+    now: () => (lastReceivedAt = Math.max(Date.now(), lastReceivedAt + 1)),
     pollIntervalMs: 500,
     admissionMode: "while-running",
     abortSignal: params.abortSignal,
@@ -77,7 +81,9 @@ export function createLinqHttpHandler(params: {
   });
   return async (req: IncomingMessage, res: ServerResponse) => {
     const respond = (status: number, body: string) => {
-      res.writeHead(status, { "Content-Type": "application/json" });
+      res.writeHead(status, {
+        "Content-Type": body.startsWith("{") ? "application/json" : "text/plain",
+      });
       res.end(body);
     };
     if (req.method !== "POST") {
@@ -169,6 +175,13 @@ export async function monitorLinqProvider(
   if (!account.webhookSecret)
     throw new Error(
       "Linq inbound requires webhookSecret (or explicitly set inboundEnabled=false)",
+    );
+  if (
+    (cfg.session?.dmScope ?? "main") === "main" &&
+    canSeveralPeopleMessage(account.config)
+  )
+    opts.runtime?.warn?.(
+      'linq: several people can message this account and they all share one conversation; set session.dmScope to "per-account-channel-peer" to keep them separate',
     );
   const path = account.config.webhookPath?.trim() || "/linq-webhook";
   if (activeWebhookPaths.has(path))

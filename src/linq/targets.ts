@@ -1,3 +1,5 @@
+import { normalizeAccountId } from "openclaw/plugin-sdk/core";
+
 export type LinqTarget =
   | {
       kind: "phone";
@@ -52,7 +54,7 @@ export function parseLinqTarget(
   }
 
   if (parts.length >= 2 && ACCOUNT_RE.test(parts[0] ?? "")) {
-    const accountId = parts[0];
+    const accountId = normalizeAccountId(parts[0]);
     const scoped = parts.slice(1).join(":");
     if (scoped.startsWith("chat:")) {
       const chatId = scoped.slice("chat:".length);

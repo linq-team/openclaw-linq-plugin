@@ -39,8 +39,7 @@
             "pattern": "^\\+[1-9]\\d{6,14}$"
           },
           "dmPolicy": {
-            "enum": ["pairing", "allowlist", "open", "disabled"],
-            "default": "pairing"
+            "enum": ["pairing", "allowlist", "open", "disabled"]
           },
           "allowFrom": {
             "type": "array",
@@ -73,8 +72,7 @@
           },
           "webhookPath": {
             "type": "string",
-            "pattern": "^/[A-Za-z0-9/_-]+$",
-            "default": "/linq-webhook"
+            "pattern": "^/[A-Za-z0-9/_-]+$"
           },
           "webhookHost": {
             "type": "string",
@@ -91,8 +89,7 @@
             "minLength": 1
           },
           "inboundEnabled": {
-            "type": "boolean",
-            "default": true
+            "type": "boolean"
           }
         },
         "$defs": {

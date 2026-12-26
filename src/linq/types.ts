@@ -29,6 +29,8 @@ export type LinqIncomingMessage = {
 };
 
 export type LinqTextPart = { type: "text"; value: string };
+/** A rich link preview; the URL is not repeated in a text part. */
+export type LinqLinkPart = { type: "link"; value: string };
 export type LinqMediaPart = {
   type: "media";
   id?: string;
@@ -38,7 +40,7 @@ export type LinqMediaPart = {
   mime_type?: string;
   size?: number;
 };
-export type LinqMessagePart = LinqTextPart | LinqMediaPart;
+export type LinqMessagePart = LinqTextPart | LinqLinkPart | LinqMediaPart;
 
 export type LinqReactionReceivedData = {
   chat_id: string;

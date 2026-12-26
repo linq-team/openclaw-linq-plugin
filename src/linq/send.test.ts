@@ -1,9 +1,16 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+const delays = vi.hoisted(() => [] as number[]);
+vi.mock("node:timers/promises", () => ({
+  setTimeout: async (ms: number) => void delays.push(ms),
+}));
 import { sendMessageLinq } from "./send.js";
 const cfg = {
   channels: { linq: { apiToken: "fixture-token", fromPhone: "+15555550101" } },
 };
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+  vi.unstubAllGlobals();
+  delays.length = 0;
+});
 describe("Linq send contract", () => {
   it("uses current nested new-chat receipt and stable idempotency body", async () => {
     const fetcher = vi.fn(async () =>
@@ -84,7 +91,7 @@ describe("Linq send contract", () => {
     ).rejects.toThrow(/Unknown/);
     expect(fetcher).not.toHaveBeenCalled();
   });
-  it("retries only throttling with the same idempotency key and rechecks fences", async () => {
+  it("retries throttling with the same idempotency key and rechecks fences", async () => {
     const fence = vi.fn();
     const fetcher = vi
       .fn()
@@ -101,14 +108,54 @@ describe("Linq send contract", () => {
     expect(fetcher).toHaveBeenCalledTimes(2);
     expect(fence).toHaveBeenCalledTimes(2);
     expect(fetcher.mock.calls[0][1].body).toBe(fetcher.mock.calls[1][1].body);
-    fetcher
-      .mockReset()
-      .mockResolvedValue(
-        new Response("sensitive-provider-body", { status: 503 }),
-      );
+  });
+  it("retries server errors, timeouts and network failures with the same key", async () => {
+    const fetcher = vi
+      .fn()
+      .mockResolvedValueOnce(new Response("", { status: 503 }))
+      .mockRejectedValueOnce(new TypeError("fetch failed"))
+      .mockRejectedValueOnce(new DOMException("timed out", "TimeoutError"))
+      .mockResolvedValueOnce(Response.json({ message: { id: "m1" } }));
+    vi.stubGlobal("fetch", fetcher);
+    expect(
+      await sendMessageLinq("linq:chat:c1", "hi", { config: cfg }),
+    ).toMatchObject({ messageId: "m1" });
+    expect(new Set(fetcher.mock.calls.map(([, init]) => init.body)).size).toBe(
+      1,
+    );
+    expect(delays).toEqual([1000, 2000, 4000]);
+  });
+  it("gives up after five attempts and never repeats a refused message", async () => {
+    const fetcher = vi.fn(async () => new Response("", { status: 503 }));
+    vi.stubGlobal("fetch", fetcher);
+    const send = () => sendMessageLinq("linq:chat:c1", "hi", { config: cfg });
+    await expect(send()).rejects.toThrow("HTTP 503");
+    expect(fetcher).toHaveBeenCalledTimes(5);
+    fetcher.mockClear();
+    fetcher.mockImplementation(async () =>
+      Response.json(
+        { error: { code: 1005, message: "private text" } },
+        { status: 400 },
+      ),
+    );
+    const refused = await send().catch((error: Error) => error.message);
+    expect(refused).toMatch(/HTTP 400, code 1005: the first message/);
+    expect(refused).not.toContain("private text");
+    expect(fetcher).toHaveBeenCalledTimes(1);
+  });
+  it("stops retrying when the turn is cancelled", async () => {
+    const controller = new AbortController();
+    const fetcher = vi.fn(async () => {
+      controller.abort(new Error("cancelled"));
+      throw new TypeError("fetch failed");
+    });
+    vi.stubGlobal("fetch", fetcher);
     await expect(
-      sendMessageLinq("linq:chat:c1", "hi", { config: cfg }),
-    ).rejects.toThrow("HTTP 503");
+      sendMessageLinq("linq:chat:c1", "hi", {
+        config: cfg,
+        signal: controller.signal,
+      }),
+    ).rejects.toThrow("cancelled");
     expect(fetcher).toHaveBeenCalledTimes(1);
   });
   it("does not invent receipts or dispatch after cancellation", async () => {

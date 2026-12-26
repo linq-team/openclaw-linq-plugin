@@ -1,9 +1,11 @@
+import { existsSync } from "node:fs";
 import {
   bindIngressLifecycleToReplyOptions,
   type ChannelIngressMonitorLifecycle,
 } from "openclaw/plugin-sdk/channel-outbound";
 import type { OpenClawConfig } from "openclaw/plugin-sdk/channel-core";
 import {
+  getAgentScopedMediaLocalRoots,
   MediaFetchError,
   saveRemoteMedia,
 } from "openclaw/plugin-sdk/media-runtime";
@@ -24,7 +26,6 @@ import {
 import type {
   LinqMediaPart,
   LinqMessageReceivedData,
-  LinqTextPart,
 } from "./types.js";
 
 const CHANNEL_ID = "linq";
@@ -33,6 +34,22 @@ const MAX_MEDIA_ATTEMPTS = 6;
 const MEDIA_UNAVAILABLE = "[attachment could not be downloaded]";
 
 type LinqInboundMedia = { id?: string; url: string; mimeType: string };
+type StagedMedia = { path: string; contentType: string };
+
+// Attachments already saved for a message that is still being retried, so that one failing
+// attachment does not make the others download again.
+const stagedByMessage = new Map<string, Map<number, StagedMedia>>();
+const MAX_STAGED_MESSAGES = 100;
+
+function stagedMediaFor(key: string): Map<number, StagedMedia> {
+  const existing = stagedByMessage.get(key);
+  if (existing) return existing;
+  const created = new Map<number, StagedMedia>();
+  stagedByMessage.set(key, created);
+  if (stagedByMessage.size > MAX_STAGED_MESSAGES)
+    stagedByMessage.delete(stagedByMessage.keys().next().value!);
+  return created;
+}
 
 type LinqLog = {
   info?: (message: string) => void;
@@ -42,13 +59,19 @@ type LinqLog = {
 export function extractLinqText(
   parts: Array<{ type: string; value?: string }>,
 ): string {
-  return parts
-    .filter(
-      (part): part is LinqTextPart =>
-        part?.type === "text" && typeof part.value === "string",
+  const lines: string[] = [];
+  for (const part of parts) {
+    if (typeof part?.value !== "string") continue;
+    if (part.type === "text") lines.push(part.value);
+    else if (
+      part.type === "link" &&
+      !parts.some(
+        (other) => other?.type === "text" && other.value?.includes(part.value!),
+      )
     )
-    .map((part) => part.value)
-    .join("\n");
+      lines.push(part.value);
+  }
+  return lines.join("\n");
 }
 
 function extractLinqMedia(
@@ -80,7 +103,7 @@ async function stageLinqMedia(
   item: LinqInboundMedia,
   token: string,
   signal?: AbortSignal,
-): Promise<{ path: string; contentType: string } | null> {
+): Promise<StagedMedia | null> {
   const save = async (url: string) => {
     const saved = await saveRemoteMedia({
       url,
@@ -202,19 +225,22 @@ export async function dispatchLinqInboundEvent(params: {
 }): Promise<void> {
   const { message, account, cfg, channelRuntime: rt } = params;
   const sender = normalizeLinqSender(message.from ?? "");
+  const ignore = (reason: string) =>
+    params.log?.info?.(
+      `linq: ignored message ${message.message.id}: ${reason}`,
+    );
+  if (message.is_from_me || !account.enabled) return;
   // Groups must not be reclassified as a trusted direct message.
-  if (
-    !/^\+[1-9]\d{6,14}$/u.test(sender) ||
-    message.is_from_me ||
-    message.is_group !== false ||
-    !account.enabled
-  )
-    return;
+  if (message.is_group !== false)
+    return ignore("it is not known to be a direct message");
+  if (!/^\+[1-9]\d{6,14}$/u.test(sender))
+    return ignore("the sender is not a phone number");
   if (!account.fromPhone || message.recipient_phone !== account.fromPhone)
-    return;
+    return ignore("it was sent to a different number than fromPhone");
   const text = extractLinqText(message.message.parts);
   const media = extractLinqMedia(message.message.parts);
-  if (!text.trim() && !media.length) return;
+  if (!text.trim() && !media.length)
+    return ignore("it has no text, link or attachment");
   const route = rt.routing.resolveAgentRoute({
     cfg,
     channel: CHANNEL_ID,
@@ -249,17 +275,22 @@ export async function dispatchLinqInboundEvent(params: {
   params.lifecycle?.abortSignal.throwIfAborted();
   // URL-only facts are not staged as model attachments by the host. Download only
   // after sender authorization, using the host's bounded, SSRF-guarded media store.
-  const stagedMedia: Array<{ path: string; contentType: string }> = [];
+  const stagedMedia: StagedMedia[] = [];
+  const stagedKey = JSON.stringify([account.accountId, message.message.id]);
+  const alreadyStaged = stagedMediaFor(stagedKey);
   let missingMedia = 0;
   const lastAttempt = (params.previousAttempts ?? 0) + 1 >= MAX_MEDIA_ATTEMPTS;
-  for (const item of media) {
-    let staged: Awaited<ReturnType<typeof stageLinqMedia>> = null;
+  for (const [index, item] of media.entries()) {
+    let staged = alreadyStaged.get(index) ?? null;
+    // OpenClaw may have cleaned the saved file up since the last attempt.
+    if (staged && !existsSync(staged.path)) staged = null;
     try {
-      staged = await stageLinqMedia(
+      staged ??= await stageLinqMedia(
         item,
         account.token,
         params.lifecycle?.abortSignal,
       );
+      if (staged) alreadyStaged.set(index, staged);
     } catch {
       params.lifecycle?.abortSignal.throwIfAborted();
       // Provider attachment URLs can contain credentials; do not expose them in errors.
@@ -271,6 +302,7 @@ export async function dispatchLinqInboundEvent(params: {
     if (staged) stagedMedia.push(staged);
     else missingMedia++;
   }
+  stagedByMessage.delete(stagedKey);
   if (missingMedia)
     params.log?.warn?.(
       `linq: ${missingMedia} attachment(s) unavailable for message ${message.message.id}; delivering without them`,
@@ -319,6 +351,16 @@ export async function dispatchLinqInboundEvent(params: {
     void markAsReadLinq(message.chat_id, account.token);
     void startTypingLinq(message.chat_id, account.token);
   }
+  // Only replies OpenClaw does not queue itself use `deliver` below. A replay of this message
+  // repeats the same keys, so Linq does not send them twice.
+  let fallbackSends = 0;
+  const fallbackOptions = (replyToId?: string | null) => ({
+    account,
+    replyToMessageId: replyToId ?? undefined,
+    idempotencyKey: `reply:${message.message.id}:${fallbackSends++}`,
+    mediaLocalRoots: getAgentScopedMediaLocalRoots(cfg, route.agentId),
+    signal: params.lifecycle?.abortSignal,
+  });
   try {
     await rt.inbound.dispatch({
       cfg,
@@ -339,16 +381,17 @@ export async function dispatchLinqInboundEvent(params: {
               : [];
           if (!payload.text && !urls.length) return { visibleReplySent: false };
           if (!urls.length)
-            await sendMessageLinq(replyTarget, payload.text ?? "", {
-              account,
-              signal: params.lifecycle?.abortSignal,
-            });
+            await sendMessageLinq(
+              replyTarget,
+              payload.text ?? "",
+              fallbackOptions(payload.replyToId),
+            );
           else
             for (const [index, mediaUrl] of urls.entries()) {
               await sendMessageLinq(
                 replyTarget,
                 index === 0 ? (payload.text ?? "") : "",
-                { account, mediaUrl, signal: params.lifecycle?.abortSignal },
+                { ...fallbackOptions(payload.replyToId), mediaUrl },
               );
             }
           return { visibleReplySent: true };

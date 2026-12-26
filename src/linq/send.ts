@@ -18,6 +18,7 @@ import type { LinqSendResult } from "./types.js";
 
 const BASE = "https://api.linqapp.com/api/partner/v3";
 const UA = "OpenClaw-Linq/1.0";
+const RETRY_DELAYS_MS = [1_000, 2_000, 4_000, 8_000];
 
 export type LinqSendOpts = {
   mediaAccess?: OutboundMediaAccess;
@@ -35,6 +36,26 @@ export type LinqSendOpts = {
   assertCurrent?: () => void;
 };
 
+async function requestError(response: Response): Promise<Error> {
+  let code: unknown;
+  try {
+    code = ((await response.json()) as { error?: { code?: unknown } }).error
+      ?.code;
+  } catch {
+    // Only the status and numeric code are reported; bodies can quote message content.
+  }
+  const detail =
+    code === 1005
+      ? ", code 1005: the first message to a new number cannot contain a link or be a reply"
+      : typeof code === "number"
+        ? `, code ${code}`
+        : "";
+  return new Error(
+    `Linq API request failed (HTTP ${response.status}${detail})`,
+  );
+}
+
+/** Safe to repeat: Linq returns the original message when it has already seen the idempotency key. */
 async function apiRequest(
   path: string,
   token: string,
@@ -50,15 +71,32 @@ async function apiRequest(
   for (let attempt = 0; ; attempt++) {
     signal?.throwIfAborted();
     await beforeAttempt?.();
-    const response = await fetch(BASE + path, {
-      method: "POST",
-      headers,
-      body: JSON.stringify(body),
-      redirect: "error",
-      signal: signal
-        ? AbortSignal.any([signal, AbortSignal.timeout(30_000)])
-        : AbortSignal.timeout(30_000),
-    });
+    const retryDelay = RETRY_DELAYS_MS[attempt];
+    let response: Response;
+    try {
+      response = await fetch(BASE + path, {
+        method: "POST",
+        headers,
+        body: JSON.stringify(body),
+        redirect: "error",
+        signal: signal
+          ? AbortSignal.any([signal, AbortSignal.timeout(30_000)])
+          : AbortSignal.timeout(30_000),
+      });
+    } catch (error) {
+      signal?.throwIfAborted();
+      if (retryDelay === undefined) throw error;
+      await delay(retryDelay, undefined, { signal });
+      continue;
+    }
+    if (
+      (response.status >= 500 || response.status === 408) &&
+      retryDelay !== undefined
+    ) {
+      await response.body?.cancel();
+      await delay(retryDelay, undefined, { signal });
+      continue;
+    }
     if (response.status === 429 && attempt < 2) {
       const retryAfter = response.headers.get("retry-after");
       const seconds = Number(retryAfter);
@@ -76,10 +114,7 @@ async function apiRequest(
       await delay(Math.max(wait, 0), undefined, { signal });
       continue;
     }
-    if (!response.ok) {
-      await response.body?.cancel();
-      throw new Error("Linq API request failed (HTTP " + response.status + ")");
-    }
+    if (!response.ok) throw await requestError(response);
     return response.json() as Promise<Record<string, any>>;
   }
 }
