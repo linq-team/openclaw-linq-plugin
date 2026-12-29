@@ -6,14 +6,20 @@ An external [OpenClaw](https://github.com/openclaw/openclaw) channel using the [
 
 Requires **OpenClaw 2026.10.1 or newer**. Automated package and Gateway checks cover the minimum release; development and live handset verification use 2026.10.9. Earlier hosts either lack required runtime APIs or restrict the durable ingress queue to trusted official plugins. Use a Node version supported by your host.
 
-The package name/version is not a claim of an npm or ClawHub release. Until a maintainer publishes a reviewed release, build and inspect the package from a reviewed checkout in an isolated development environment:
+Install the plugin from ClawHub:
+
+```bash
+openclaw plugins install clawhub:openclaw-linq-plugin
+```
+
+Keep the `clawhub:` prefix: without it, older OpenClaw versions look for the package on npm, where it isn't published.
+
+To try a change that isn't released yet, build the package from a checkout and install it:
 
 ```bash
 npm ci --ignore-scripts
-npm run check
 npm pack
-# On the intended host, after reviewing the package:
-openclaw plugins install ./openclaw-linq-plugin-1.0.0.tgz
+openclaw plugins install ./openclaw-linq-plugin-*.tgz
 ```
 
 The tarball contains compiled JavaScript, a separate setup entry, the channel manifest, README and license. An arbitrary source checkout is not equivalent to this built artifact. Include plugin id `linq` if your host uses a plugin allowlist. Do not enable two copies.
@@ -164,7 +170,7 @@ See [CONTRIBUTING.md](./CONTRIBUTING.md) to set up, test and send a change. GitH
 
 The Gateway test packs the plugin and runs that package. Set `LINQ_PACKAGE_ROOT` to an installed/extracted tarball’s absolute root to make both integration tests use it instead. To try a change by hand, install the output of `npm pack`: with `plugins.load.paths` pointing at a checkout, OpenClaw cannot render `/status`. The harness locates version-specific host loader internals only for verification; production imports use public SDK subpaths.
 
-Tests do not establish real Linq permissions, provisioning, public webhook reachability, Apple availability, carrier delivery or live media-format support. See [VERIFICATION.md](./VERIFICATION.md) for the account-backed OpenClaw 2026.10.9 text/photo round trip, handset confirmations and remaining transport limitations.
+Tests do not establish real Linq permissions, provisioning, public webhook reachability, Apple availability, carrier delivery or live media-format support. See [VERIFICATION.md](https://github.com/linq-team/openclaw-linq-plugin/blob/main/VERIFICATION.md) for the text and photo tests on a real phone from November 2, 2026, before group chats and reactions.
 
 ## License
 
