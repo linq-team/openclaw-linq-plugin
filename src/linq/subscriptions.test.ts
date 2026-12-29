@@ -183,7 +183,11 @@ describe("Linq webhook subscriptions", () => {
       expect.objectContaining({
         method: "POST",
         body: JSON.stringify({
-          subscribed_events: ["message.received"],
+          subscribed_events: [
+            "message.received",
+            "reaction.added",
+            "reaction.removed",
+          ],
           target_url: "https://agent.example.com/linq-webhook",
           phone_numbers: ["+15551112222"],
         }),

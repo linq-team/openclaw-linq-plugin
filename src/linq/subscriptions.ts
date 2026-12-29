@@ -1,4 +1,8 @@
-export const LINQ_INBOUND_WEBHOOK_EVENTS = ["message.received"] as const;
+export const LINQ_INBOUND_WEBHOOK_EVENTS = [
+  "message.received",
+  "reaction.added",
+  "reaction.removed",
+] as const;
 
 const LINQ_API_BASE = "https://api.linqapp.com/api/partner/v3";
 const UA = "OpenClaw-Linq/1.0";
@@ -66,13 +70,16 @@ async function fetchLinq(
   return response;
 }
 
-function hasInboundWebhookEvents(
+/** Setup by an older version asked for messages only, so that is what makes a subscription ours. */
+const receivesMessages = (subscription: LinqWebhookSubscription) =>
+  subscription.subscribed_events.includes("message.received");
+
+export const missingInboundWebhookEvents = (
   subscription: LinqWebhookSubscription,
-): boolean {
-  return LINQ_INBOUND_WEBHOOK_EVENTS.every((event) =>
-    subscription.subscribed_events.includes(event),
+) =>
+  LINQ_INBOUND_WEBHOOK_EVENTS.filter(
+    (event) => !subscription.subscribed_events.includes(event),
   );
-}
 
 function matchesWebhookSubscription(params: {
   subscription: LinqWebhookSubscription;
@@ -85,7 +92,7 @@ function matchesWebhookSubscription(params: {
   if (!subscription.is_active) {
     return false;
   }
-  if (!hasInboundWebhookEvents(subscription)) {
+  if (!receivesMessages(subscription)) {
     return false;
   }
   if (subscription.target_url !== expectedUrl) {
@@ -135,7 +142,7 @@ export function findReplaceableLinqWebhookSubscriptions(
   );
 
   return subscriptions.filter((subscription) => {
-    if (!subscription.is_active || !hasInboundWebhookEvents(subscription)) {
+    if (!subscription.is_active || !receivesMessages(subscription)) {
       return false;
     }
     if (matchesWebhookSubscription({ subscription, targetUrl, phoneNumber })) {
@@ -178,6 +185,27 @@ export async function createLinqWebhookSubscription(params: {
     {
       method: "POST",
       body: JSON.stringify(body),
+    },
+  );
+}
+
+/** Adds what this version needs. The subscription keeps its other events and its signing secret. */
+export async function addInboundWebhookEvents(params: {
+  token: string;
+  subscription: LinqWebhookSubscription;
+}): Promise<LinqWebhookSubscription> {
+  const { subscription } = params;
+  return fetchLinqJson<LinqWebhookSubscription>(
+    params.token,
+    `/webhook-subscriptions/${encodeURIComponent(subscription.id)}`,
+    {
+      method: "PUT",
+      body: JSON.stringify({
+        subscribed_events: [
+          ...subscription.subscribed_events,
+          ...missingInboundWebhookEvents(subscription),
+        ],
+      }),
     },
   );
 }

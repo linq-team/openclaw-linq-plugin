@@ -8,6 +8,8 @@ const send = vi.hoisted(() => vi.fn(async () => ({})));
 const saveMedia = vi.hoisted(() =>
   vi.fn(async () => ({ path: "/fixture/photo.png", contentType: "image/png" })),
 );
+const startTyping = vi.hoisted(() => vi.fn());
+const stopTyping = vi.hoisted(() => vi.fn());
 const attachmentUrl = vi.hoisted(() => vi.fn());
 const ownMessage = vi.hoisted(() => vi.fn(async () => false));
 const MediaFetchError = vi.hoisted(
@@ -31,8 +33,8 @@ vi.mock("./send.js", () => ({
   hasJoinedThreadLinq: ownMessage,
   sendMessageLinq: send,
   markAsReadLinq: send,
-  startTypingLinq: send,
-  stopTypingLinq: send,
+  startTypingLinq: startTyping,
+  stopTypingLinq: stopTyping,
 }));
 const data = {
   chat: { id: "c1", is_group: false, owner_handle: { handle: "+15555550101" } },
@@ -115,6 +117,28 @@ describe("inbound binding", () => {
         }),
       ),
     ).toBe("see " + link.value);
+  });
+
+  it("shows typing for as long as the agent works", async () => {
+    vi.useFakeTimers();
+    try {
+      let finish = () => {};
+      const { rt } = fixture();
+      rt.inbound.dispatch.mockImplementation(
+        () => new Promise<void>((resolve) => (finish = resolve)),
+      );
+      const done = deliver({ ...data, service: "iMessage" }, rt);
+      await vi.advanceTimersByTimeAsync(130_000);
+      expect(startTyping).toHaveBeenCalledTimes(3);
+      expect(stopTyping).not.toHaveBeenCalled();
+      finish();
+      await done;
+      expect(stopTyping).toHaveBeenCalledOnce();
+      await vi.advanceTimersByTimeAsync(130_000);
+      expect(startTyping).toHaveBeenCalledTimes(3);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("says why a message was ignored", async () => {

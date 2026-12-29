@@ -48,7 +48,7 @@ export function createLinqPluginBase(): ChannelPlugin<
     setupWizard: linqOnboardingAdapter,
     capabilities: {
       chatTypes: ["direct", "group"],
-      reactions: false,
+      reactions: true,
       media: true,
     },
     reload: { configPrefixes: ["channels.linq"] },

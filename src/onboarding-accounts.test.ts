@@ -30,6 +30,14 @@ function linq(subscriptions: Subscription[], fail?: "create" | "delete") {
         subscriptions.push(created);
         return Response.json({ ...created, signing_secret: "new-secret" });
       }
+      if (method === "PUT") {
+        const id = path.split("/").pop();
+        log.push("update " + id);
+        const entry = subscriptions.find((each) => each.id === id)!;
+        return Response.json(
+          Object.assign(entry, JSON.parse(String(init?.body))),
+        );
+      }
       if (method === "DELETE") {
         const id = path.split("/").pop();
         log.push("delete " + id);
@@ -167,6 +175,41 @@ describe("direct-message policy", () => {
     expect(
       setPolicy(inherited, "pairing", "sales").channels!.linq!.accounts!.sales,
     ).toEqual({ dmPolicy: "pairing", allowFrom: [] });
+  });
+});
+
+describe("a webhook made by an older version", () => {
+  const rerun = async (confirm: boolean) => {
+    const subscriptions = [oldSubscription()];
+    const log = linq(subscriptions);
+    const result = await configure({
+      config: configured,
+      phone: oldPhone,
+      mode: "existing",
+      url: oldUrl,
+      confirm: (message) => !message.startsWith("Add reactions") || confirm,
+    });
+    return { log, subscriptions, account: result.linq };
+  };
+  it("gets reactions added and keeps its secret", async () => {
+    const { log, subscriptions, account } = await rerun(true);
+    expect(log).toEqual(["update old"]);
+    expect(subscriptions).toEqual([
+      {
+        ...oldSubscription(),
+        subscribed_events: [
+          "message.received",
+          "reaction.added",
+          "reaction.removed",
+        ],
+      },
+    ]);
+    expect(account.webhookSecret).toBe("old-secret");
+  });
+  it("still works as it is", async () => {
+    const { log, account } = await rerun(false);
+    expect(log).toEqual([]);
+    expect(account).toMatchObject(configured);
   });
 });
 

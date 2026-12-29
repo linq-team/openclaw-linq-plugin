@@ -25,7 +25,7 @@ Run `openclaw configure --section channels` and select **Linq (Messaging API)**.
 1. Accepts a masked token or host-managed SecretRef and probes available numbers.
 2. Selects the sending phone number in E.164 format.
 3. Offers existing HTTPS ingress, path-scoped Tailscale/Cloudflare instructions, or explicit outbound-only mode. It does not start tunnels or expose the Gateway UI.
-4. After confirmation, creates/reuses a subscription for **only the selected phone number**, subscribes to `message.received`, pins webhook version `2026-02-03`, and saves the signing secret. A forbidden phone-filtered subscription is never silently broadened into account-wide access.
+4. After confirmation, creates/reuses a subscription for **only the selected phone number**, subscribes to `message.received`, `reaction.added` and `reaction.removed`, pins webhook version `2026-02-03`, and saves the signing secret. A forbidden phone-filtered subscription is never silently broadened into account-wide access.
 
 An existing subscription without its secret needs explicit recreation. Shared/multi-number subscriptions are not automatically deleted. A new webhook URL is subscribed before the old subscription is removed; replacing a subscription on the same URL briefly interrupts inbound delivery. If nothing could be changed at Linq, setup keeps the previous settings. Switching to outbound-only asks before removing an owned subscription; failed/shared cleanup preserves existing configuration.
 
@@ -59,7 +59,7 @@ Example `openclaw.json` (provide the environment variables and configure SecretR
 }
 ```
 
-Setting `webhookUrl` manually does not create a remote subscription. Create one in Linq for that exact version-pinned URL, only the selected number, and `message.received`; store its signing secret. Inbound startup requires token, `fromPhone` and secret. The route runs on the existing Gateway HTTP server, not a new port. The legacy `webhookHost` field is accepted for migration but unused.
+Setting `webhookUrl` manually does not create a remote subscription. Create one in Linq for that exact version-pinned URL, only the selected number, and `message.received`, `reaction.added` and `reaction.removed`; store its signing secret. Inbound startup requires token, `fromPhone` and secret. The route runs on the existing Gateway HTTP server, not a new port. The legacy `webhookHost` field is accepted for migration but unused.
 
 For outbound-only set `inboundEnabled: false`; no webhook route is registered. `fromPhone` remains required for phone-number targets. Use **one** of `apiToken` or `tokenFile`. Literal tokens work, but SecretRefs are preferable. The host resolves env/file/exec SecretRefs; the plugin does not bypass provider policy. Implicit `LINQ_API_TOKEN` fallback is default-account only. An explicitly unreadable or empty token file fails closed.
 
@@ -124,16 +124,25 @@ Targets: `linq:+15555550102`, `linq:chat:<chat_id>`, `linq:<accountId>:+15555550
 | Outgoing media                           | HTTPS URLs or host-authorized local files                         |
 | Local media upload                       | Linq attachment negotiation and guarded upload; 100 MiB local cap |
 | Quoted replies                           | Provider message-id references                                    |
-| Read/typing                              | Best-effort, authorized iMessage conversations only               |
+| Read/typing                              | Best-effort, authorized iMessage conversations only; typing also in groups, for as long as the agent works |
+| Reactions                                | The agent can add and remove its own, and hears about those on its messages; see [Reactions](#reactions) |
 | Sender policy/routing                    | Stable host ingress and account-scoped pairing                    |
 | Webhook persistence/replay/restart       | Host SQLite ingress queue                                         |
 | Durable final replies                    | Host message adapter, receipts, fences and idempotency keys       |
 | Group chats                              | Mention-gated text and media; no read receipts (Linq limitation)  |
 | Sending mentions, managing group members | **Not implemented**                                               |
-| Reactions, edit, unsend                  | **Not implemented**; not advertised                               |
+| Edit, unsend, placing stickers           | **Not implemented**; not advertised                               |
 | Native voice notes, calls, live location | **Not implemented**; ordinary audio files may be media            |
 
 Provider plan, recipient, file-size, format, throughput and outbound engagement limits still apply. Inbound attachments use the host SSRF guard, a 100 MiB per-file cap, a 30-second deadline and local staging before agent dispatch. A temporary download failure is retried for up to six attempts; a permanent one (deleted, refused or over the cap) is not. Either way the message is then delivered with a note in place of the attachment, so later messages in that chat are not held up. Local files must pass host media-root/read policy. Uploads use the host SSRF guard; no Linq bearer token goes to the upload host. Remote media must be reachable by Linq. Attachment URLs do not expire by default. On Linq's opt-in ephemeral tier they last 15 minutes and the file is removed after roughly 24–48 hours; the plugin requests a fresh URL when one is refused.
+
+### Reactions
+
+The agent can react with the `react` action of OpenClaw's `message` tool. Without a `messageId` the reaction goes to the message it is answering. ❤️ 👍 👎 😂 ‼️ ❓ become iMessage tapbacks, and any other single emoji is sent as it is. `remove: true` takes one reaction back, and an empty emoji takes back all of the agent's own.
+
+When someone who may message the agent reacts to one of its messages, the agent reads about it with the next message. A reaction never starts an answer by itself. In a group, reactions of allowed members count without a mention.
+
+A subscription made by an older version only receives messages. Run `openclaw configure --section channels` again to add reactions to it; its signing secret stays the same. Or add `reaction.added` and `reaction.removed` to it in Linq.
 
 ## Delivery and security
 

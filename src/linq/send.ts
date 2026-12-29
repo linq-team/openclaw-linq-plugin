@@ -329,10 +329,29 @@ export async function getAttachmentUrlLinq(
   return typeof data.download_url === "string" ? data.download_url : null;
 }
 
+/** Reads one thing from Linq; null when it is gone or not ours. Throws when Linq cannot say right now. */
+export async function readLinq(
+  path: string,
+  token: string,
+  signal?: AbortSignal,
+): Promise<Record<string, unknown> | null> {
+  const timeout = AbortSignal.timeout(5000);
+  const response = await fetch(BASE + path, {
+    headers: { Authorization: "Bearer " + token, "User-Agent": UA },
+    redirect: "error",
+    signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+  });
+  if (response.ok) return (await response.json()) as Record<string, unknown>;
+  await response.body?.cancel();
+  const { status } = response;
+  if (status >= 500 || status === 408 || status === 429)
+    throw new Error(`Linq lookup failed (HTTP ${status})`);
+  return null;
+}
+
 /**
  * Whether this line sent one of the last 100 messages in the thread of `messageId`. iMessage points
- * a reply at the first message of its thread, which is often the one the agent answered. Throws when
- * Linq cannot say right now.
+ * a reply at the first message of its thread, which is often the one the agent answered.
  */
 export async function hasJoinedThreadLinq(
   messageId: string,
@@ -340,30 +359,28 @@ export async function hasJoinedThreadLinq(
   signal?: AbortSignal,
 ): Promise<boolean> {
   if (joinedThreadIds.has(messageId)) return true;
-  const timeout = AbortSignal.timeout(5000);
-  const response = await fetch(
-    BASE +
-      "/messages/" +
-      encodeURIComponent(messageId) +
-      "/thread?limit=100&order=desc",
-    {
-      headers: { Authorization: "Bearer " + token, "User-Agent": UA },
-      redirect: "error",
-      signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
-    },
+  const thread = await readLinq(
+    `/messages/${encodeURIComponent(messageId)}/thread?limit=100&order=desc`,
+    token,
+    signal,
   );
-  if (!response.ok) {
-    await response.body?.cancel();
-    const { status } = response;
-    if (status >= 500 || status === 408 || status === 429)
-      throw new Error(`Linq thread lookup failed (HTTP ${status})`);
-    // The message is gone or belongs to someone else.
-    return false;
-  }
-  const { messages } = (await response.json()) as {
-    messages?: { is_from_me?: unknown }[];
-  };
+  const messages = thread?.messages as { is_from_me?: unknown }[] | undefined;
   const joined = messages?.some(({ is_from_me }) => is_from_me === true) ?? false;
   if (joined) rememberJoinedThread(messageId);
   return joined;
+}
+
+export type LinqReaction = { type: string; custom_emoji?: string };
+
+/** Safe to repeat: a line has at most one tapback on a message. */
+export async function sendReactionLinq(
+  messageId: string,
+  reaction: LinqReaction & { operation: "add" | "remove"; part_index?: number },
+  token: string,
+): Promise<void> {
+  await apiRequest(
+    `/messages/${encodeURIComponent(messageId)}/reactions`,
+    token,
+    reaction,
+  );
 }

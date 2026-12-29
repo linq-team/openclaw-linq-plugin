@@ -228,6 +228,9 @@ function parseLinqTimestamp(value: string): number | undefined {
   return Number.isFinite(timestamp) ? timestamp : undefined;
 }
 
+/** Linq shows one typing call for about 85 seconds, and an agent can work for longer than that. */
+const TYPING_REFRESH_MS = 60_000;
+
 export async function dispatchLinqInboundEvent(params: {
   cfg: OpenClawConfig;
   account: ResolvedLinqAccount;
@@ -478,10 +481,14 @@ export async function dispatchLinqInboundEvent(params: {
     media: stagedMedia,
     extra: { Service: message.service },
   });
+  let typing: NodeJS.Timeout | undefined;
   if (message.service === "iMessage") {
     // Linq has no read receipts in groups.
     if (!isGroup) void markAsReadLinq(message.chat_id, account.token);
-    void startTypingLinq(message.chat_id, account.token);
+    const showTyping = () =>
+      void startTypingLinq(message.chat_id, account.token);
+    showTyping();
+    typing = setInterval(showTyping, TYPING_REFRESH_MS);
   }
   // Only replies OpenClaw does not queue itself use `deliver` below. A replay of this message
   // repeats the same keys, so Linq does not send them twice.
@@ -535,6 +542,7 @@ export async function dispatchLinqInboundEvent(params: {
       },
     });
   } finally {
+    clearInterval(typing);
     if (message.service === "iMessage")
       void stopTypingLinq(message.chat_id, account.token);
   }
