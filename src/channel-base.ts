@@ -9,6 +9,10 @@ import {
   type ChannelPlugin,
 } from "openclaw/plugin-sdk/core";
 import {
+  resolveChannelGroupRequireMention,
+  resolveChannelGroupToolsPolicy,
+} from "openclaw/plugin-sdk/channel-policy";
+import {
   findLinqAccountKey,
   listLinqAccountIds,
   resolveDefaultLinqAccountId,
@@ -43,7 +47,7 @@ export function createLinqPluginBase(): ChannelPlugin<
     },
     setupWizard: linqOnboardingAdapter,
     capabilities: {
-      chatTypes: ["direct"],
+      chatTypes: ["direct", "group"],
       reactions: false,
       media: true,
     },
@@ -113,6 +117,17 @@ export function createLinqPluginBase(): ChannelPlugin<
           approveHint: formatPairingApproveHint("linq"),
         };
       },
+    },
+    groups: {
+      resolveRequireMention: ({ cfg, accountId, groupId }) =>
+        resolveChannelGroupRequireMention({
+          cfg,
+          channel: "linq",
+          accountId,
+          groupId,
+        }),
+      resolveToolPolicy: (params) =>
+        resolveChannelGroupToolsPolicy({ ...params, channel: "linq" }),
     },
     setup: {
       resolveAccountId: ({ accountId }) => normalizeAccountId(accountId),

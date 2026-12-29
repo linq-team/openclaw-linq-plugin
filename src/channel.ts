@@ -54,7 +54,7 @@ export const linqPlugin: ChannelPlugin<ResolvedLinqAccount, LinqProbe> = {
           // A bare word is a contact name to look up, not a chat id.
           return (
             parseLinqTarget(id ?? "").kind === "phone" ||
-            /(?:^|:)chat:/u.test(id ?? "") ||
+            /(?:^|:)(?:chat|group):/u.test(id ?? "") ||
             /^(?:linq:)?[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/iu.test(
               id ?? "",
             )
@@ -63,7 +63,7 @@ export const linqPlugin: ChannelPlugin<ResolvedLinqAccount, LinqProbe> = {
           return false;
         }
       },
-      hint: "linq:+15556667777 | linq:chat:<chat_id> | linq:<accountId>:+15556667777",
+      hint: "linq:+15556667777 | linq:chat:<chat_id> | linq:group:<chat_id> | linq:<accountId>:+15556667777",
     },
   },
   outbound: {

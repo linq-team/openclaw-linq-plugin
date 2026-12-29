@@ -48,6 +48,30 @@ describe("LinqConfigSchema", () => {
     expect(invalid.success).toBe(false);
   });
 
+  it("accepts group settings and rejects unknown ones", () => {
+    const group = {
+      requireMention: false,
+      tools: { deny: ["exec"] },
+      toolsBySender: { "id:+15556667777": { alsoAllow: ["exec"] } },
+    };
+    expect(
+      LinqConfigSchema.safeParse({
+        groupPolicy: "allowlist",
+        groupAllowFrom: ["+15556667777"],
+        groups: { "*": group },
+        historyLimit: 0,
+      }).success,
+    ).toBe(true);
+    for (const invalid of [
+      { groupPolicy: "pairing" },
+      { groups: { g1: { requiremention: true } } },
+      // OpenClaw throws on a sender key without a type.
+      { groups: { g1: { toolsBySender: { "+15556667777": {} } } } },
+      { historyLimit: -1 },
+    ])
+      expect(LinqConfigSchema.safeParse(invalid).success).toBe(false);
+  });
+
   it("rejects non-HTTPS webhook targets and the Gateway root path", () => {
     expect(
       LinqConfigSchema.safeParse({

@@ -17,6 +17,7 @@ import {
   symlink,
   writeFile,
 } from "node:fs/promises";
+import { existsSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -90,7 +91,12 @@ const members = Object.fromEntries(
     "apart",
     "crash",
     "inherits",
-  ].map((name, index) => [name, "+1555555020" + index]),
+    "group",
+    "groupReply",
+    "groupTools",
+    "groupOwner",
+    "groupOpen",
+  ].map((name, index) => [name, "+155555502" + String(index).padStart(2, "0")]),
 );
 const stranger = "+15555550999";
 /** Requests the model received, as text, with the marker each one answers. */
@@ -104,6 +110,21 @@ const accepted = [];
  * "hang" accepts and never answers.
  */
 const failures = new Map();
+/** Message id -> the messages of its thread, oldest first. */
+const threads = new Map();
+const joinThread = (message, repliedTo) => {
+  const thread = threads.get(repliedTo) ?? [];
+  thread.push(message);
+  threads.set(message.id, thread);
+};
+/** Messages whose thread the plugin asked Linq for, and what Linq answers each time. */
+const lookups = [];
+const lookupAnswers = {
+  "sent-before-restart": ["hang", 500, "ours"],
+  "from-someone-else": ["theirs"],
+  deleted: [404],
+};
+const ranFile = (mark) => path.join(home, "ran-" + mark);
 const textOf = (content) =>
   typeof content === "string"
     ? content
@@ -117,6 +138,9 @@ const fixture = createServer(async (req, res) => {
     res.end(JSON.stringify(value));
   };
   const send = /^\/api\/partner\/v3\/chats\/([^/]+)\/messages$/.exec(req.url);
+  const lookup = /^\/api\/partner\/v3\/messages\/([^/]+)\/thread$/.exec(
+    req.url,
+  );
   if (req.url === "/v1/chat/completions") {
     const messages = body.messages ?? [];
     // OpenClaw may add its own context after the message, so take the last marker a user sent.
@@ -132,10 +156,28 @@ const fixture = createServer(async (req, res) => {
       .flatMap((m) => (Array.isArray(m.content) ? m.content : []))
       .filter((part) => part.image_url?.url?.startsWith("data:image/")).length;
     res.writeHead(200, { "Content-Type": "text/event-stream" });
-    for (const [delta, finish_reason] of [
-      [{ role: "assistant", content: "Reply to " + marker }, null],
-      [{}, "stop"],
-    ])
+    // A message named "exec" makes the model run a command that leaves a file behind.
+    const runs =
+      marker?.startsWith("MARK-exec") &&
+      modelRequests.filter((entry) => entry.marker === marker).length === 1;
+    const call = {
+      index: 0,
+      id: "call-" + modelRequests.length,
+      type: "function",
+      function: {
+        name: "exec",
+        arguments: JSON.stringify({ command: `touch "${ranFile(marker)}"` }),
+      },
+    };
+    for (const [delta, finish_reason] of runs
+      ? [
+          [{ role: "assistant", tool_calls: [call] }, null],
+          [{}, "tool_calls"],
+        ]
+      : [
+          [{ role: "assistant", content: "Reply to " + marker }, null],
+          [{}, "stop"],
+        ])
       res.write(
         "data: " +
           JSON.stringify({
@@ -152,7 +194,7 @@ const fixture = createServer(async (req, res) => {
     json({ phone_numbers: [{ phone_number: "+15555550101" }] });
   } else if (send) {
     const chat = decodeURIComponent(send[1]);
-    const { parts, idempotency_key: key } = body.message;
+    const { parts, idempotency_key: key, reply_to } = body.message;
     const text = parts.map((part) => part.value ?? "").join("\n");
     attempts.push({ chat, key, text });
     const failure = failures.get(chat)?.shift();
@@ -163,10 +205,19 @@ const fixture = createServer(async (req, res) => {
     if (!message) {
       message = { chat, key, text, id: "reply-" + accepted.length };
       accepted.push(message);
+      joinThread({ id: message.id, is_from_me: true }, reply_to?.message_id);
     }
     if (failure === "drop") return req.socket.destroy();
     if (failure === "hang") return;
     json({ message: { id: message.id }, chat_id: chat });
+  } else if (lookup) {
+    const id = decodeURIComponent(lookup[1]);
+    lookups.push(id);
+    const answer = lookupAnswers[id]?.shift();
+    if (answer === "hang") return;
+    if (typeof answer === "number") return json({ error: {} }, answer);
+    const thread = threads.get(id) ?? [{ id, is_from_me: answer === "ours" }];
+    json({ messages: thread.toReversed(), next_cursor: null });
   } else {
     // Read receipts and typing are optional; the plugin must work without them.
     res.writeHead(404).end();
@@ -227,6 +278,13 @@ const configFor = (port) => ({
     file: path.join(home, "gateway.log"),
   },
   session: { dmScope: "per-account-channel-peer" },
+  // Once owners are listed, OpenClaw runs commands for owners only.
+  commands: {
+    ownerAllowFrom: [members.groupOwner, members.group, members.commands].map(
+      (phone) => "linq:" + phone,
+    ),
+  },
+  messages: { groupChat: { mentionPatterns: ["\\bclaw\\b"] } },
   plugins: {
     allow: ["linq"],
     load: { paths: [packageRoot] },
@@ -236,6 +294,14 @@ const configFor = (port) => ({
     linq: {
       apiToken: "fixture-not-a-credential",
       ...topLevel,
+      groups: {
+        "*": {
+          tools: { deny: ["exec"] },
+          toolsBySender: {
+            ["id:" + members.groupTools]: { deny: ["write"] },
+          },
+        },
+      },
       accounts: named,
     },
   },
@@ -338,20 +404,40 @@ async function post(
     signed = true,
     id = "event-" + ++nextEvent,
     parts = [],
+    group = false,
+    mention = false,
+    replyTo,
   } = {},
 ) {
   const { webhookPath, webhookSecret, fromPhone } = accounts[account];
+  // iMessage points a reply at the first message of its thread.
+  const threadStart = threads.get(replyTo)?.[0].id ?? replyTo;
+  joinThread({ id, is_from_me: false }, replyTo);
   const body = JSON.stringify({
     webhook_version: "2026-02-03",
     event_id: id,
     event_type: "message.received",
     data: {
       id,
-      chat: { id: chat, is_group: false, owner_handle: { handle: fromPhone } },
+      chat: { id: chat, is_group: group, owner_handle: { handle: fromPhone } },
       sender_handle: { handle: from },
-      parts: [...(text ? [{ type: "text", value: text }] : []), ...parts],
+      parts: [
+        ...(text
+          ? [
+              {
+                type: "text",
+                value: (mention ? "Dana " : "") + text,
+                mentions: mention
+                  ? [{ handle: fromPhone, is_me: true, range: [0, 4] }]
+                  : null,
+              },
+            ]
+          : []),
+        ...parts,
+      ],
+      ...(threadStart ? { reply_to: { message_id: threadStart } } : {}),
       direction: "inbound",
-      service: "SMS",
+      service: group ? "iMessage" : "SMS",
     },
   });
   let status;
@@ -540,6 +626,102 @@ const scenarios = {
         `${chat} must not see the other conversation`,
       );
     assert((await ask("apart-a", "same", { from })).text.includes(secret));
+  },
+  async "a group hears the agent only when it is addressed"() {
+    const from = members.group;
+    const say = { group: true, from };
+    const ask1 = { ...say, mention: true };
+    await post("group", "CONTEXT-lunch at one?", say);
+    const refused = marker("refused");
+    await post("group", refused, { ...ask1, from: stranger });
+    // Another number of this plugin; answering it could go on forever.
+    await post("group", refused, { ...ask1, from: accounts.pair.fromPhone });
+    // A command runs without the agent, so the waiting message stays for the next question.
+    await post("group", "/status", ask1);
+    await waitFor("the /status answer", () => sentTo("group").some(isStatus));
+    await post("group-2", "CONTEXT-elsewhere", say);
+    const first = await ask("group", "first", ask1);
+    assert(first.text.includes("CONTEXT-lunch"), "waiting messages are shown");
+    assert(!first.text.includes("CONTEXT-elsewhere"), "groups stay separate");
+    const second = await ask("group", "second", ask1);
+    assert(
+      second.text.split("CONTEXT-lunch").length <= 2,
+      "but only once; newer OpenClaw versions keep them in the conversation",
+    );
+    await ask("group", "claw-by-name", say);
+    assert.equal(sentTo("group").length, 4);
+    assert(!reachedModel(refused));
+    // The same person's direct conversation is a different one.
+    const direct = await ask("group-direct", "direct", { from });
+    assert(!direct.text.includes("MARK-first"));
+  },
+  async "a reply to the agent counts as a mention"() {
+    const from = members.groupReply;
+    const say = { group: true, from };
+    const mark = marker("start");
+    await post("replies", mark, { ...say, mention: true });
+    const { id } = await replyTo("replies", mark);
+    // The agent's answer is in the thread of the message it answered, so these point at that one.
+    await ask("replies", "to-the-agent", { ...say, replyTo: id });
+    await ask("replies", "to-the-agent-again", { ...say, replyTo: id });
+    assert.equal(lookups.length, 1, "a thread with the agent is looked up once");
+    for (const other of ["from-someone-else", "deleted"])
+      await post("replies", "CONTEXT-" + other, { ...say, replyTo: other });
+    // Linq does not answer at first; the message must wait, not be dropped.
+    const late = await ask("replies", "late", {
+      ...say,
+      replyTo: "sent-before-restart",
+    });
+    assert(late.text.includes("CONTEXT-from-someone-else"));
+    assert(late.text.includes("CONTEXT-deleted"));
+    assert.equal(sentTo("replies").length, 4);
+    assert.equal(
+      lookups.filter((entry) => entry === "sent-before-restart").length,
+      3,
+    );
+    await post("replies", "CONTEXT-stranger", {
+      ...say,
+      from: stranger,
+      replyTo: "never-looked-up",
+    });
+    await ask("replies", "end", { ...say, mention: true });
+    assert(!lookups.includes("never-looked-up"));
+  },
+  async "group tool settings apply, also per member"() {
+    const say = { group: true, mention: true };
+    // The tools offered to the model prove little: newer OpenClaw versions list a denied tool
+    // and refuse it when it is used.
+    const ran = async (chat, options) =>
+      existsSync(ranFile((await ask(chat, "exec", options)).marker));
+    assert(await ran("tools-direct", { from: members.groupTools }));
+    assert(!(await ran("tools", { ...say, from: members.group })));
+    assert(
+      await ran("tools", { ...say, from: members.groupTools }),
+      "a member's own setting replaces the one of the group",
+    );
+  },
+  async "opening direct messages does not open groups"() {
+    const open = { account: "Open", group: true, mention: true };
+    const refused = marker("refused");
+    await post("open-group", refused, { ...open, from: stranger });
+    await ask("open-group", "listed", { ...open, from: members.groupOpen });
+    // Linq can leave out whether a chat is a group. Then nobody is answered.
+    const unknown = marker("unknown");
+    await post("unknown-chat", unknown, {
+      ...open,
+      group: null,
+      from: members.groupOpen,
+    });
+    await ask("unknown-chat", "known", { ...open, from: members.groupOpen });
+    assert.equal(sentTo("open-group").length, 1);
+    assert.equal(sentTo("unknown-chat").length, 1);
+    assert(!reachedModel(refused) && !reachedModel(unknown));
+  },
+  async "an owner can make a group answer everything"() {
+    const say = { group: true, from: members.groupOwner };
+    await post("activation", "/activation always", { ...say, mention: true });
+    await waitFor("the /activation answer", () => sentTo("activation").length);
+    await ask("activation", "no-mention", say);
   },
   async "pairing survives a failed code and ends in access"() {
     const pair = { account: "pair", from: "+15555550105" };

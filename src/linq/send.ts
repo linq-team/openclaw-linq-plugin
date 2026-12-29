@@ -18,6 +18,16 @@ import type { LinqSendResult } from "./types.js";
 
 const BASE = "https://api.linqapp.com/api/partner/v3";
 const UA = "OpenClaw-Linq/1.0";
+/** Recent messages whose thread this line wrote in, so another reply there needs no lookup. */
+const joinedThreadIds = new Set<string>();
+const MAX_JOINED_THREAD_IDS = 1000;
+
+function rememberJoinedThread(messageId: string): void {
+  joinedThreadIds.add(messageId);
+  if (joinedThreadIds.size > MAX_JOINED_THREAD_IDS)
+    joinedThreadIds.delete(joinedThreadIds.values().next().value!);
+}
+
 const RETRY_DELAYS_MS = [1_000, 2_000, 4_000, 8_000];
 
 export type LinqSendOpts = {
@@ -186,8 +196,6 @@ export async function sendMessageLinq(
   opts: LinqSendOpts = {},
 ): Promise<LinqSendResult> {
   const target = parseLinqTarget(to, opts.accountId ?? opts.account?.accountId);
-  if (target.kind === "group")
-    throw new Error("Linq group sends are not enabled in this plugin version");
   if (opts.accountId && target.accountId && opts.accountId !== target.accountId)
     throw new Error("Linq target account does not match selected account");
   if (
@@ -247,7 +255,7 @@ export async function sendMessageLinq(
   const chatId =
     data.chat_id ??
     data.chat?.id ??
-    (target.kind === "chat" ? target.chatId : undefined);
+    (target.kind === "phone" ? undefined : target.chatId);
   if (
     typeof messageId !== "string" ||
     !messageId ||
@@ -258,6 +266,7 @@ export async function sendMessageLinq(
       "Linq accepted the request without a usable receipt; delivery outcome is unknown",
     );
   }
+  rememberJoinedThread(messageId);
   return {
     messageId,
     chatId,
@@ -318,4 +327,43 @@ export async function getAttachmentUrlLinq(
   }
   const data = (await response.json()) as { download_url?: unknown };
   return typeof data.download_url === "string" ? data.download_url : null;
+}
+
+/**
+ * Whether this line sent one of the last 100 messages in the thread of `messageId`. iMessage points
+ * a reply at the first message of its thread, which is often the one the agent answered. Throws when
+ * Linq cannot say right now.
+ */
+export async function hasJoinedThreadLinq(
+  messageId: string,
+  token: string,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  if (joinedThreadIds.has(messageId)) return true;
+  const timeout = AbortSignal.timeout(5000);
+  const response = await fetch(
+    BASE +
+      "/messages/" +
+      encodeURIComponent(messageId) +
+      "/thread?limit=100&order=desc",
+    {
+      headers: { Authorization: "Bearer " + token, "User-Agent": UA },
+      redirect: "error",
+      signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+    },
+  );
+  if (!response.ok) {
+    await response.body?.cancel();
+    const { status } = response;
+    if (status >= 500 || status === 408 || status === 429)
+      throw new Error(`Linq thread lookup failed (HTTP ${status})`);
+    // The message is gone or belongs to someone else.
+    return false;
+  }
+  const { messages } = (await response.json()) as {
+    messages?: { is_from_me?: unknown }[];
+  };
+  const joined = messages?.some(({ is_from_me }) => is_from_me === true) ?? false;
+  if (joined) rememberJoinedThread(messageId);
+  return joined;
 }

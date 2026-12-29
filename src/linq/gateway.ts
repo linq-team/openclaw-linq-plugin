@@ -217,6 +217,14 @@ export async function monitorLinqProvider(
         channelRuntime: rt.channel,
         lifecycle,
         previousAttempts: claim.attempts,
+        readGroupActivation: async (session) => {
+          // The async read is missing from the oldest supported host (2026.10.1).
+          const { getSessionEntryAsync, getSessionEntry } = rt.agent.session;
+          const entry = getSessionEntryAsync
+            ? await getSessionEntryAsync(session)
+            : getSessionEntry(session);
+          return entry?.groupActivation;
+        },
         log: opts.runtime,
       });
     },
