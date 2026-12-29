@@ -1,8 +1,8 @@
-// @ts-nocheck - Legacy setup wizard compatibility surface; the concrete setup
-// adapter lives on the channel plugin's `setup` property.
-import type { OpenClawConfig } from "openclaw/plugin-sdk";
+import type { OpenClawConfig } from "openclaw/plugin-sdk/channel-core";
+import { resolveConfiguredSecretInputString } from "openclaw/plugin-sdk/secret-input-runtime";
+import { resolveGatewayPort } from "openclaw/plugin-sdk/core";
 import type {
-  ChannelSetupAdapter as ChannelOnboardingAdapter,
+  ChannelSetupWizardAdapter as ChannelOnboardingAdapter,
   ChannelSetupDmPolicy as ChannelOnboardingDmPolicy,
   DmPolicy,
   WizardPrompter,
@@ -12,64 +12,36 @@ import {
   normalizeAccountId,
   addWildcardAllowFrom,
   promptAccountId,
+  runSingleChannelSecretStep,
 } from "openclaw/plugin-sdk/setup";
 import {
+  findLinqAccountKey,
+  canSeveralPeopleMessage,
   listLinqAccountIds,
   resolveDefaultLinqAccountId,
-  resolveLinqAccount,
   resolveLinqAccountForStatus,
+  resolveOwnLinqConfig,
 } from "./linq/accounts.js";
 import { probeLinq } from "./linq/probe.js";
-import {
-  createLinqWebhookSubscription,
-  deleteLinqWebhookSubscription,
-  findLinqWebhookSubscription,
-  findReplaceableLinqWebhookSubscriptions,
-  listLinqWebhookSubscriptions,
-} from "./linq/subscriptions.js";
+import { DEFAULT_LINQ_WEBHOOK_PATH } from "./linq/onboarding-ingress.js";
+import { configureLinqWebhookOnboarding } from "./linq/onboarding-webhook.js";
 
 const channel = "linq" as const;
-const webhookPathPattern = /^\/[A-Za-z0-9/_-]*$/u;
 
-function validateWebhookPath(value: string | undefined): string | undefined {
-  const trimmed = value?.trim() ?? "";
-  if (!trimmed) {
-    return "Required";
-  }
-  return webhookPathPattern.test(trimmed)
-    ? undefined
-    : "Use a path like /linq-webhook with letters, numbers, _, -, or /.";
-}
+const accountKey = (cfg: OpenClawConfig, accountId: string) =>
+  findLinqAccountKey(cfg, accountId) ?? accountId;
 
-function parseWebhookUrl(value: string | undefined): URL | null {
-  const trimmed = value?.trim() ?? "";
-  if (!trimmed) {
-    return null;
-  }
-  try {
-    return new URL(trimmed);
-  } catch {
-    return null;
-  }
-}
-
-function validateWebhookUrl(value: string | undefined): string | undefined {
-  const url = parseWebhookUrl(value);
-  if (!url) {
-    return "Enter a valid URL.";
-  }
-  if (url.pathname === "/") {
-    return "Include a webhook path, for example /linq-webhook.";
-  }
-  return validateWebhookPath(url.pathname);
-}
+/** True when this account's settings live at the top level rather than under `accounts`. */
+const isTopLevelAccount = (cfg: OpenClawConfig, accountId: string) =>
+  accountId === DEFAULT_ACCOUNT_ID && !findLinqAccountKey(cfg, accountId);
 
 function setLinqAccountPatch(
   cfg: OpenClawConfig,
   accountId: string,
   patch: Record<string, unknown>,
 ): OpenClawConfig {
-  if (accountId === DEFAULT_ACCOUNT_ID) {
+  const key = accountKey(cfg, accountId);
+  if (isTopLevelAccount(cfg, accountId)) {
     return {
       ...cfg,
       channels: {
@@ -90,8 +62,8 @@ function setLinqAccountPatch(
         enabled: true,
         accounts: {
           ...cfg.channels?.linq?.accounts,
-          [accountId]: {
-            ...cfg.channels?.linq?.accounts?.[accountId],
+          [key]: {
+            ...cfg.channels?.linq?.accounts?.[key],
             ...patch,
           },
         },
@@ -100,18 +72,102 @@ function setLinqAccountPatch(
   };
 }
 
-function setLinqDmPolicy(cfg: OpenClawConfig, dmPolicy: DmPolicy) {
-  const allowFrom =
-    dmPolicy === "open" ? addWildcardAllowFrom(cfg.channels?.linq?.allowFrom) : undefined;
+function clearLinqAccountFields(
+  cfg: OpenClawConfig,
+  accountId: string,
+  fields: readonly string[],
+): OpenClawConfig {
+  const clear = (value: unknown): Record<string, unknown> => {
+    const next = { ...(value as Record<string, unknown> | undefined) };
+    for (const field of fields) {
+      delete next[field];
+    }
+    return next;
+  };
+  const key = accountKey(cfg, accountId);
+  if (isTopLevelAccount(cfg, accountId)) {
+    return {
+      ...cfg,
+      channels: {
+        ...cfg.channels,
+        linq: clear(cfg.channels?.linq),
+      },
+    };
+  }
   return {
     ...cfg,
     channels: {
       ...cfg.channels,
       linq: {
         ...cfg.channels?.linq,
-        dmPolicy,
-        ...(allowFrom ? { allowFrom } : {}),
+        accounts: {
+          ...cfg.channels?.linq?.accounts,
+          [key]: clear(cfg.channels?.linq?.accounts?.[key]),
+        },
       },
+    },
+  };
+}
+
+const isWildcard = (entry: string | number) => String(entry).trim() === "*";
+
+function setLinqDmPolicy(
+  cfg: OpenClawConfig,
+  dmPolicy: DmPolicy,
+  accountId = resolveDefaultLinqAccountId(cfg),
+): OpenClawConfig {
+  const current =
+    resolveLinqAccountForStatus({ cfg, accountId }).config.allowFrom ?? [];
+  // "*" admits everyone under any policy, so it must go when the account stops being open.
+  const allowFrom =
+    dmPolicy === "open"
+      ? addWildcardAllowFrom(current)
+      : current.some(isWildcard)
+        ? current.filter((entry) => !isWildcard(entry))
+        : undefined;
+  return setLinqAccountPatch(cfg, accountId, {
+    dmPolicy,
+    ...(allowFrom ? { allowFrom } : {}),
+  });
+}
+
+function linqDmPolicyKeys(cfg: OpenClawConfig, accountId?: string) {
+  const id = accountId ?? resolveDefaultLinqAccountId(cfg);
+  const prefix = isTopLevelAccount(cfg, id)
+    ? "channels.linq"
+    : `channels.linq.accounts.${accountKey(cfg, id)}`;
+  return {
+    policyKey: `${prefix}.dmPolicy`,
+    allowFromKey: `${prefix}.allowFrom`,
+  };
+}
+
+/** OpenClaw puts every direct message into one shared conversation unless told otherwise. */
+async function promptSeparateConversations(
+  cfg: OpenClawConfig,
+  accountId: string,
+  prompter: WizardPrompter,
+): Promise<OpenClawConfig> {
+  if (cfg.session?.dmScope) return cfg;
+  await prompter.note(
+    [
+      "By default OpenClaw keeps all direct messages in one conversation.",
+      "If several people text this number, the agent can repeat what one person said to another.",
+      "Separate conversations apply to every OpenClaw channel, not only Linq.",
+    ].join("\n"),
+    "Direct message conversations",
+  );
+  const separate = await prompter.confirm({
+    message: "Keep a separate conversation for each person?",
+    initialValue: canSeveralPeopleMessage(
+      resolveLinqAccountForStatus({ cfg, accountId }).config,
+    ),
+  });
+  return {
+    ...cfg,
+    session: {
+      ...cfg.session,
+      dmScope: separate ? "per-account-channel-peer" : "main",
     },
   };
 }
@@ -148,17 +204,26 @@ async function selectLinqPhone(params: {
     const probe = await probeLinq(token, 5000);
     phoneNumbers = probe.ok ? (probe.phoneNumbers ?? []) : [];
     if (!probe.ok && probe.error) {
-      await prompter.note(`Could not list Linq phone numbers: ${probe.error}`, "Linq phone lookup");
+      await prompter.note(
+        `Could not list Linq phone numbers: ${probe.error}`,
+        "Linq phone lookup",
+      );
     }
   } catch (err) {
-    await prompter.note(`Could not list Linq phone numbers: ${String(err)}`, "Linq phone lookup");
+    await prompter.note(
+      `Could not list Linq phone numbers: ${String(err)}`,
+      "Linq phone lookup",
+    );
   }
 
   if (phoneNumbers.length > 0) {
     return String(
       await prompter.select({
         message: "Linq sender phone number",
-        initialValue: existingPhone && phoneNumbers.includes(existingPhone) ? existingPhone : phoneNumbers[0],
+        initialValue:
+          existingPhone && phoneNumbers.includes(existingPhone)
+            ? existingPhone
+            : phoneNumbers[0],
         options: phoneNumbers.map((phone) => ({ value: phone, label: phone })),
       }),
     );
@@ -169,114 +234,12 @@ async function selectLinqPhone(params: {
     await prompter.text({
       message: "Linq phone number (E.164 format, e.g. +15551234567)",
       initialValue: existingPhone,
-      validate: (value) => (value?.trim() ? undefined : "Required"),
+      validate: (value) =>
+        /^\+[1-9]\d{6,14}$/u.test(value?.trim() ?? "")
+          ? undefined
+          : "Enter an E.164 phone number",
     }),
   ).trim();
-}
-
-async function maybeCreateLinqWebhookSubscription(params: {
-  prompter: WizardPrompter;
-  token: string;
-  webhookUrl: string;
-  previousWebhookUrl?: string;
-  fromPhone: string;
-  previousFromPhone?: string;
-  hasWebhookSecret: boolean;
-}): Promise<string | null> {
-  const {
-    prompter,
-    token,
-    webhookUrl,
-    previousWebhookUrl,
-    fromPhone,
-    previousFromPhone,
-    hasWebhookSecret,
-  } = params;
-  if (!token?.trim()) {
-    return null;
-  }
-  try {
-    const subscriptions = await listLinqWebhookSubscriptions(token);
-    const parsedWebhookUrl = parseWebhookUrl(webhookUrl);
-    const isPublicHttps = parsedWebhookUrl?.protocol === "https:";
-    const existing = findLinqWebhookSubscription(subscriptions, webhookUrl, fromPhone);
-    if (existing) {
-      await prompter.note(
-        `Found Linq webhook subscription ${existing.id} for ${webhookUrl}.`,
-        "Linq webhook",
-      );
-      if (hasWebhookSecret) {
-        return null;
-      }
-      if (!isPublicHttps) {
-        await prompter.note(
-          "Skipping Linq webhook subscription recreation because the webhook URL is not HTTPS.",
-          "Linq webhook",
-        );
-        return null;
-      }
-      const recreateForSecret = await prompter.confirm({
-        message: "Recreate the existing Linq webhook subscription to store its signing secret?",
-        initialValue: true,
-      });
-      if (!recreateForSecret) {
-        await prompter.note(
-          "Linq only returns the signing secret when creating a subscription. Delete/recreate the subscription or enter the secret manually if inbound signatures fail.",
-          "Linq webhook secret",
-        );
-        return null;
-      }
-      await deleteLinqWebhookSubscription({ token, subscriptionId: existing.id });
-    }
-
-    if (!isPublicHttps) {
-      await prompter.note(
-        "Skipping Linq webhook subscription creation because the webhook URL is not HTTPS.",
-        "Linq webhook",
-      );
-      return null;
-    }
-
-    const replaceable = findReplaceableLinqWebhookSubscriptions(subscriptions, {
-      targetUrl: webhookUrl,
-      phoneNumber: fromPhone,
-      previousTargetUrl: previousWebhookUrl,
-      previousPhoneNumber: previousFromPhone,
-    });
-    if (replaceable.length > 0) {
-      const replace = await prompter.confirm({
-        message: `Replace ${replaceable.length} stale Linq webhook subscription${replaceable.length === 1 ? "" : "s"} before creating the current one?`,
-        initialValue: true,
-      });
-      if (!replace) {
-        return null;
-      }
-      for (const subscription of replaceable) {
-        await deleteLinqWebhookSubscription({ token, subscriptionId: subscription.id });
-      }
-    }
-
-    const create = await prompter.confirm({
-      message: "Create Linq webhook subscription for inbound messages?",
-      initialValue: true,
-    });
-    if (!create) {
-      return null;
-    }
-    const subscription = await createLinqWebhookSubscription({
-      token,
-      targetUrl: webhookUrl,
-      phoneNumber: fromPhone,
-    });
-    await prompter.note(
-      `Created Linq webhook subscription ${subscription.id}.`,
-      "Linq webhook",
-    );
-    return subscription.signing_secret?.trim() || null;
-  } catch (err) {
-    await prompter.note(`Could not configure Linq webhook subscription: ${String(err)}`, "Linq webhook");
-    return null;
-  }
 }
 
 const dmPolicy: ChannelOnboardingDmPolicy = {
@@ -284,15 +247,20 @@ const dmPolicy: ChannelOnboardingDmPolicy = {
   channel,
   policyKey: "channels.linq.dmPolicy",
   allowFromKey: "channels.linq.allowFrom",
-  getCurrent: (cfg) => cfg.channels?.linq?.dmPolicy ?? "open",
-  setPolicy: (cfg, policy) => setLinqDmPolicy(cfg, policy),
+  resolveConfigKeys: linqDmPolicyKeys,
+  getCurrent: (cfg, accountId) =>
+    resolveLinqAccountForStatus({ cfg, accountId }).config.dmPolicy ??
+    "pairing",
+  setPolicy: setLinqDmPolicy,
 };
 
 export const linqOnboardingAdapter: ChannelOnboardingAdapter = {
   channel,
   getStatus: async ({ cfg }) => {
     const configured = listLinqAccountIds(cfg).some((accountId) =>
-      Boolean(resolveLinqAccountForStatus({ cfg, accountId }).token),
+      Boolean(
+        resolveLinqAccountForStatus({ cfg, accountId }).tokenSource !== "none",
+      ),
     );
     return {
       channel,
@@ -307,13 +275,21 @@ export const linqOnboardingAdapter: ChannelOnboardingAdapter = {
   configure: async ({
     cfg,
     prompter,
+    options,
     accountOverrides,
     shouldPromptAccountIds,
     forceAllowFrom,
   }) => {
+    const beforePersistentEffect = (
+      options as
+        | (typeof options & { beforePersistentEffect?: () => Promise<void> })
+        | undefined
+    )?.beforePersistentEffect;
     const linqOverride = accountOverrides.linq?.trim();
     const defaultLinqAccountId = resolveDefaultLinqAccountId(cfg);
-    let linqAccountId = linqOverride ? normalizeAccountId(linqOverride) : defaultLinqAccountId;
+    let linqAccountId = linqOverride
+      ? normalizeAccountId(linqOverride)
+      : defaultLinqAccountId;
     if (shouldPromptAccountIds && !linqOverride) {
       linqAccountId = await promptAccountId({
         cfg,
@@ -326,129 +302,146 @@ export const linqOnboardingAdapter: ChannelOnboardingAdapter = {
     }
 
     let next = cfg;
-    const resolvedAccount = resolveLinqAccount({
+    const resolvedAccount = resolveLinqAccountForStatus({
       cfg: next,
       accountId: linqAccountId,
     });
-    const accountConfigured = Boolean(resolvedAccount.token);
     const allowEnv = linqAccountId === DEFAULT_ACCOUNT_ID;
-    const canUseEnv = allowEnv && Boolean(process.env.LINQ_API_TOKEN?.trim());
     const hasConfigToken = Boolean(
       resolvedAccount.config.apiToken || resolvedAccount.config.tokenFile,
     );
-
-    let token: string | null = null;
-    if (!accountConfigured) {
-      await noteLinqTokenHelp(prompter);
-    }
-    if (canUseEnv && !resolvedAccount.config.apiToken) {
-      const keepEnv = await prompter.confirm({
-        message: "LINQ_API_TOKEN detected. Use env var?",
-        initialValue: true,
-      });
-      if (keepEnv) {
-        next = {
-          ...next,
-          channels: {
-            ...next.channels,
-            linq: {
-              ...next.channels?.linq,
-              enabled: true,
-            },
-          },
-        };
-      } else {
-        token = String(
-          await prompter.text({
-            message: "Enter Linq API token",
-            validate: (value) => (value?.trim() ? undefined : "Required"),
+    const tokenStep = await runSingleChannelSecretStep({
+      cfg: next,
+      prompter: {
+        confirm: prompter.confirm,
+        select: prompter.select,
+        note: prompter.note,
+        text: (params) =>
+          prompter.text({
+            ...params,
+            ...(params.message === "Enter Linq API token"
+              ? { sensitive: true }
+              : {}),
           }),
-        ).trim();
-      }
-    } else if (hasConfigToken) {
-      const keep = await prompter.confirm({
-        message: "Linq token already configured. Keep it?",
-        initialValue: true,
-      });
-      if (!keep) {
-        token = String(
-          await prompter.text({
-            message: "Enter Linq API token",
-            validate: (value) => (value?.trim() ? undefined : "Required"),
-          }),
-        ).trim();
-      }
-    } else {
-      token = String(
-        await prompter.text({
-          message: "Enter Linq API token",
-          validate: (value) => (value?.trim() ? undefined : "Required"),
-        }),
-      ).trim();
-    }
-
-    if (token) {
-      next = setLinqAccountPatch(next, linqAccountId, { enabled: true, apiToken: token });
-    }
+      },
+      providerHint: channel,
+      credentialLabel: "Linq API token",
+      secretInputMode: options?.secretInputMode,
+      accountConfigured: Boolean(resolvedAccount.token) || hasConfigToken,
+      hasConfigToken,
+      allowEnv,
+      envValue: allowEnv ? process.env.LINQ_API_TOKEN?.trim() : undefined,
+      envPrompt: "LINQ_API_TOKEN detected. Use env var?",
+      keepPrompt: "Linq token already configured. Keep it?",
+      inputPrompt: "Enter Linq API token",
+      preferredEnvVar: "LINQ_API_TOKEN",
+      onMissingConfigured: async () => await noteLinqTokenHelp(prompter),
+      applyUseEnv: (currentCfg) =>
+        setLinqAccountPatch(
+          clearLinqAccountFields(currentCfg, linqAccountId, [
+            "apiToken",
+            "tokenFile",
+          ]),
+          linqAccountId,
+          { enabled: true },
+        ),
+      applySet: (currentCfg, value) => {
+        const cleared = clearLinqAccountFields(currentCfg, linqAccountId, [
+          "tokenFile",
+        ]);
+        return setLinqAccountPatch(cleared, linqAccountId, {
+          enabled: true,
+          apiToken: value,
+        });
+      },
+    });
+    next = tokenStep.cfg;
 
     // --- fromPhone ---
-    const accountAfterToken = resolveLinqAccount({ cfg: next, accountId: linqAccountId });
-    const previousFromPhone = accountAfterToken.fromPhone;
+    const accountAfterToken = resolveLinqAccountForStatus({
+      cfg: next,
+      accountId: linqAccountId,
+    });
+    let tokenForSetup = tokenStep.resolvedValue ?? accountAfterToken.token;
+    if (!tokenForSetup && accountAfterToken.config.apiToken) {
+      const resolved = await resolveConfiguredSecretInputString({
+        config: next,
+        env: process.env,
+        value: accountAfterToken.config.apiToken,
+        path:
+          linqAccountId === DEFAULT_ACCOUNT_ID
+            ? "channels.linq.apiToken"
+            : `channels.linq.accounts.${linqAccountId}.apiToken`,
+      });
+      tokenForSetup = resolved.value ?? "";
+      if (!tokenForSetup)
+        throw new Error(
+          "Linq setup cannot resolve the selected API token reference",
+        );
+    }
+    // A new named account inherits top-level settings, but the top-level webhook is not its own.
+    const own = resolveOwnLinqConfig(next, linqAccountId);
+    const previousFromPhone = own.fromPhone?.trim() || undefined;
     const fromPhone = await selectLinqPhone({
       prompter,
-      token: accountAfterToken.token,
-      existingPhone: accountAfterToken.fromPhone,
+      token: tokenForSetup,
+      existingPhone: previousFromPhone,
     });
 
     next = setLinqAccountPatch(next, linqAccountId, { fromPhone });
 
-    // --- Webhook config ---
-    const linqSection = (next.channels as Record<string, unknown> | undefined)?.linq as
-      | Record<string, unknown>
-      | undefined;
-    const existingWebhookPath = (linqSection?.webhookPath as string) ?? "/linq-webhook";
-    const existingWebhookUrl =
-      (linqSection?.webhookUrl as string) ?? `http://localhost:3100${existingWebhookPath}`;
-    const previousWebhookUrl =
-      typeof linqSection?.webhookUrl === "string" ? linqSection.webhookUrl : undefined;
-    const webhookUrl = String(
-      await prompter.text({
-        message: "Webhook URL",
-        initialValue: existingWebhookUrl,
-        validate: validateWebhookUrl,
-      }),
-    ).trim();
-
-    const webhookPath = parseWebhookUrl(webhookUrl)?.pathname ?? existingWebhookPath;
-
-    next = {
-      ...next,
-      channels: {
-        ...next.channels,
-        linq: {
-          ...next.channels?.linq,
-          webhookUrl,
-          webhookPath,
-        },
-      },
-    };
-
-    const accountAfterWebhook = resolveLinqAccount({ cfg: next, accountId: linqAccountId });
-    const webhookSecret = await maybeCreateLinqWebhookSubscription({
+    // --- Public webhook ingress ---
+    const webhookResult = await configureLinqWebhookOnboarding({
       prompter,
-      token: accountAfterWebhook.token,
-      webhookUrl,
-      previousWebhookUrl,
+      token: tokenForSetup,
       fromPhone,
       previousFromPhone,
-      hasWebhookSecret: Boolean(accountAfterWebhook.webhookSecret),
+      existingWebhookUrl: own.webhookUrl,
+      existingWebhookPath:
+        own.webhookPath ??
+        (linqAccountId === DEFAULT_ACCOUNT_ID
+          ? undefined
+          : `${DEFAULT_LINQ_WEBHOOK_PATH}-${linqAccountId}`),
+      hasWebhookSecret: Boolean(own.webhookSecret),
+      gatewayPort: resolveGatewayPort(next),
+      beforePersistentEffect,
     });
-    if (webhookSecret) {
-      next = setLinqAccountPatch(next, linqAccountId, { webhookSecret });
+    if (webhookResult.mode === "inbound") {
+      next = setLinqAccountPatch(next, linqAccountId, {
+        inboundEnabled: true,
+        webhookUrl: webhookResult.webhookUrl,
+        webhookPath: webhookResult.webhookPath,
+        ...(webhookResult.signingSecret
+          ? { webhookSecret: webhookResult.signingSecret }
+          : {}),
+      });
+      if (webhookResult.clearSigningSecret) {
+        next = clearLinqAccountFields(next, linqAccountId, ["webhookSecret"]);
+      }
+    } else if (webhookResult.mode === "outbound-only") {
+      next = setLinqAccountPatch(next, linqAccountId, {
+        inboundEnabled: false,
+        webhookPath: webhookResult.webhookPath,
+      });
+      next = clearLinqAccountFields(next, linqAccountId, [
+        "webhookUrl",
+        "webhookSecret",
+      ]);
+    } else if (previousFromPhone) {
+      // The old number's webhook is still active, so keep the settings that belong to it.
+      next = setLinqAccountPatch(next, linqAccountId, {
+        fromPhone: previousFromPhone,
+      });
     }
 
-    if (!next.channels?.linq?.dmPolicy) {
-      next = setLinqDmPolicy(next, "open");
+    if (
+      !resolveLinqAccountForStatus({ cfg: next, accountId: linqAccountId })
+        .config.dmPolicy
+    ) {
+      next = setLinqAccountPatch(next, linqAccountId, { dmPolicy: "pairing" });
+    }
+    if (webhookResult.mode === "inbound") {
+      next = await promptSeparateConversations(next, linqAccountId, prompter);
     }
 
     return { cfg: next, accountId: linqAccountId };
