@@ -133,7 +133,7 @@ if (!stage) {
     console.log("PASS cold setup without credentials or runtime registration");
   } else if (stage === "package") {
     assert.equal(registry.channels[0].plugin.id, "linq");
-    assert.equal(registry.channels[0].plugin.capabilities.reactions, false);
+    assert.equal(registry.channels[0].plugin.capabilities.reactions, true);
     assert.equal(
       JSON.stringify(registry.channels[0].plugin.capabilities.chatTypes),
       '["direct","group"]',
