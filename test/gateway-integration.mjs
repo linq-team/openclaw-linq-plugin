@@ -130,6 +130,14 @@ const lookupAnswers = {
 const chats = new Map();
 const messages = new Map();
 const reactions = [];
+/** The webhook subscription of the default account, as an older version of the plugin made it. */
+const subscription = {
+  id: "older",
+  is_active: true,
+  subscribed_events: ["message.received"],
+  target_url: "https://messages.example.com/linq-default",
+  phone_numbers: ["+15555550101"],
+};
 const ranFile = (mark) => path.join(home, "ran-" + mark);
 const textOf = (content) =>
   typeof content === "string"
@@ -243,6 +251,13 @@ const fixture = createServer(async (req, res) => {
     if (typeof answer === "number") return json({ error: {} }, answer);
     const thread = threads.get(id) ?? [{ id, is_from_me: answer === "ours" }];
     json({ messages: thread.toReversed(), next_cursor: null });
+  } else if (req.url === "/api/partner/v3/webhook-subscriptions") {
+    json({ subscriptions: [subscription] });
+  } else if (
+    req.method === "PUT" &&
+    req.url === "/api/partner/v3/webhook-subscriptions/older"
+  ) {
+    json(Object.assign(subscription, body));
   } else if (found) {
     json(found);
   } else if (reaction) {
@@ -273,7 +288,11 @@ globalThis.fetch.mock = {};`,
 );
 const accounts = {
   // The top-level number, which must keep working next to the named accounts.
-  default: { fromPhone: "+15555550101", dmPolicy: "allowlist" },
+  default: {
+    fromPhone: "+15555550101",
+    dmPolicy: "allowlist",
+    webhookUrl: "https://messages.example.com/linq-default",
+  },
   // Capital letters: OpenClaw itself calls this account "open".
   Open: { fromPhone: "+15555550103", dmPolicy: "open" },
   pair: { fromPhone: "+15555550104", dmPolicy: "pairing", allowFrom: [] },
@@ -813,6 +832,23 @@ const scenarios = {
     await talk("reactions-group", { ...group, id: "talk-group" }, group.from);
     assert.equal(sentTo("reactions").length, 3, "a reaction gets no answer");
     assert.equal(sentTo("reactions-group").length, 3);
+  },
+  async "a webhook made by an older version gets reactions at startup"() {
+    const { subscribed_events, ...rest } = await waitFor(
+      "the updated subscription",
+      () => subscription.subscribed_events.length > 1 && subscription,
+    );
+    assert.deepEqual(subscribed_events, [
+      "message.received",
+      "reaction.added",
+      "reaction.removed",
+    ]);
+    assert.deepEqual(rest, {
+      id: "older",
+      is_active: true,
+      target_url: accounts.default.webhookUrl,
+      phone_numbers: [accounts.default.fromPhone],
+    });
   },
   async "an owner can make a group answer everything"() {
     const say = { group: true, from: members.groupOwner };

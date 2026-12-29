@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  addInboundWebhookEvents,
   createLinqWebhookSubscription,
   deleteLinqWebhookSubscription,
   findLinqWebhookSubscription,
@@ -154,6 +155,83 @@ describe("Linq webhook subscriptions", () => {
         },
       ).map((subscription) => subscription.id),
     ).toEqual(["stale-same-url", "stale-old-url"]);
+  });
+
+  describe("a subscription made by an older version", () => {
+    const targetUrl = "https://agent.example.com/linq-webhook";
+    const phoneNumber = "+15551112222";
+    const older = {
+      id: "older",
+      is_active: true,
+      subscribed_events: ["message.received", "call.ended"],
+      target_url: targetUrl,
+      phone_numbers: [phoneNumber],
+    };
+    const update = async (
+      subscriptions: object[],
+      abortSignal?: AbortSignal,
+    ) => {
+      const fetchMock = vi.fn(async (_url: string, init?: RequestInit) =>
+        Response.json(init?.method === "PUT" ? {} : { subscriptions }),
+      );
+      vi.stubGlobal("fetch", fetchMock);
+      const added = await addInboundWebhookEvents({
+        token: "token",
+        targetUrl,
+        phoneNumber,
+        abortSignal,
+      });
+      const changes = fetchMock.mock.calls
+        .filter(([, init]) => init?.method)
+        .map(([url, init]) => [
+          init?.method,
+          url.split("/").at(-1),
+          JSON.parse(String(init?.body)),
+        ]);
+      return { added, changes };
+    };
+    it("gets reactions and keeps its other events", async () => {
+      expect(await update([older])).toEqual({
+        added: true,
+        changes: [
+          [
+            "PUT",
+            "older",
+            {
+              subscribed_events: [
+                "message.received",
+                "call.ended",
+                "reaction.added",
+                "reaction.removed",
+              ],
+            },
+          ],
+        ],
+      });
+    });
+    it("is left alone when it is complete, not clearly ours, or the Gateway stops", async () => {
+      const complete = {
+        ...older,
+        subscribed_events: [
+          "message.received",
+          "reaction.added",
+          "reaction.removed",
+        ],
+      };
+      for (const other of [
+        complete,
+        { ...older, is_active: false },
+        { ...older, target_url: "https://other.example.com/linq-webhook" },
+        { ...older, phone_numbers: null },
+        { ...older, phone_numbers: [phoneNumber, "+15553334444"] },
+        { ...older, subscribed_events: ["message.sent"] },
+      ])
+        expect(await update([other])).toEqual({ added: false, changes: [] });
+      expect(await update([older], AbortSignal.abort())).toEqual({
+        added: false,
+        changes: [],
+      });
+    });
   });
 
   it("creates inbound webhook subscriptions and returns the signing secret", async () => {

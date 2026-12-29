@@ -2,10 +2,8 @@ import { detectBinary, type WizardPrompter } from "openclaw/plugin-sdk/setup";
 import {
   createLinqWebhookSubscription,
   deleteLinqWebhookSubscription,
-  addInboundWebhookEvents,
   findLinqWebhookSubscription,
   findReplaceableLinqWebhookSubscriptions,
-  missingInboundWebhookEvents,
   listLinqWebhookSubscriptions,
   type LinqWebhookSubscription,
 } from "./subscriptions.js";
@@ -101,24 +99,6 @@ async function setupLinqWebhookSubscription(params: {
         "Linq webhook",
       );
       if (secretMatches) {
-        if (
-          missingInboundWebhookEvents(existing).length > 0 &&
-          (await prompter.confirm({
-            message:
-              "Add reactions to the existing Linq webhook subscription? It only receives messages now.",
-            initialValue: true,
-          }))
-        ) {
-          await guardPersistentEffect(params.beforePersistentEffect);
-          return {
-            state: "ready",
-            detail: "Added reactions to the existing subscription.",
-            subscription: await addInboundWebhookEvents({
-              token,
-              subscription: existing,
-            }),
-          };
-        }
         return {
           state: "ready",
           detail: "Reused existing subscription.",

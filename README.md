@@ -142,7 +142,7 @@ The agent can react with the `react` action of OpenClaw's `message` tool. Withou
 
 When someone who may message the agent reacts to one of its messages, the agent reads about it with the next message. A reaction never starts an answer by itself. In a group, reactions of allowed members count without a mention.
 
-A subscription made by an older version only receives messages. Run `openclaw configure --section channels` again to add reactions to it; its signing secret stays the same. Or add `reaction.added` and `reaction.removed` to it in Linq.
+A webhook subscription made by an older version only receives messages. When the Gateway starts, the plugin adds the two reaction events to it, if it has exactly this account's `webhookUrl` and only its `fromPhone`. Its signing secret stays the same. Without a `webhookUrl` in the configuration, add `reaction.added` and `reaction.removed` to the subscription in Linq yourself.
 
 ## Delivery and security
 

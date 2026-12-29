@@ -74,13 +74,6 @@ async function fetchLinq(
 const receivesMessages = (subscription: LinqWebhookSubscription) =>
   subscription.subscribed_events.includes("message.received");
 
-export const missingInboundWebhookEvents = (
-  subscription: LinqWebhookSubscription,
-) =>
-  LINQ_INBOUND_WEBHOOK_EVENTS.filter(
-    (event) => !subscription.subscribed_events.includes(event),
-  );
-
 function matchesWebhookSubscription(params: {
   subscription: LinqWebhookSubscription;
   targetUrl: string;
@@ -189,25 +182,37 @@ export async function createLinqWebhookSubscription(params: {
   );
 }
 
-/** Adds what this version needs. The subscription keeps its other events and its signing secret. */
+/**
+ * Adds the events that this version needs to the subscription that setup made for this account, and
+ * says whether it did. Its other events, its number and its signing secret stay the same.
+ */
 export async function addInboundWebhookEvents(params: {
   token: string;
-  subscription: LinqWebhookSubscription;
-}): Promise<LinqWebhookSubscription> {
-  const { subscription } = params;
-  return fetchLinqJson<LinqWebhookSubscription>(
+  targetUrl: string;
+  phoneNumber: string;
+  abortSignal?: AbortSignal;
+}): Promise<boolean> {
+  const subscription = findLinqWebhookSubscription(
+    await listLinqWebhookSubscriptions(params.token),
+    params.targetUrl,
+    params.phoneNumber,
+  );
+  const missing = LINQ_INBOUND_WEBHOOK_EVENTS.filter(
+    (event) => !subscription?.subscribed_events.includes(event),
+  );
+  if (!subscription || !missing.length || params.abortSignal?.aborted)
+    return false;
+  await fetchLinq(
     params.token,
     `/webhook-subscriptions/${encodeURIComponent(subscription.id)}`,
     {
       method: "PUT",
       body: JSON.stringify({
-        subscribed_events: [
-          ...subscription.subscribed_events,
-          ...missingInboundWebhookEvents(subscription),
-        ],
+        subscribed_events: [...subscription.subscribed_events, ...missing],
       }),
     },
   );
+  return true;
 }
 
 export async function deleteLinqWebhookSubscription(params: {

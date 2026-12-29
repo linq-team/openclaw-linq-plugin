@@ -21,6 +21,7 @@ import {
   dispatchLinqReaction,
   normalizeLinqReactionEvent,
 } from "./reactions.js";
+import { addInboundWebhookEvents } from "./subscriptions.js";
 import type { LinqWebhookEvent } from "./types.js";
 import { createLinqWebhookHandler } from "./webhook.js";
 
@@ -266,6 +267,25 @@ export async function monitorLinqProvider(
       }),
     });
     opts.runtime?.info("Linq signed webhook registered at " + path);
+    // Not awaited: messages work without it.
+    if (account.config.webhookUrl)
+      void addInboundWebhookEvents({
+        token: account.token,
+        targetUrl: account.config.webhookUrl,
+        phoneNumber: account.fromPhone,
+        abortSignal: opts.abortSignal,
+      }).then(
+        (added) => {
+          if (added)
+            opts.runtime?.info(
+              "linq: added reactions to this account's webhook subscription, which only had messages",
+            );
+        },
+        (error) =>
+          opts.runtime?.warn?.(
+            `linq: could not check this account's webhook subscription for reactions; messages still work: ${String(error)}`,
+          ),
+      );
     await waitUntilAbort(opts.abortSignal);
   } finally {
     unregister?.();
