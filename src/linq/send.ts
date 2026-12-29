@@ -18,14 +18,14 @@ import type { LinqSendResult } from "./types.js";
 
 const BASE = "https://api.linqapp.com/api/partner/v3";
 const UA = "OpenClaw-Linq/1.0";
-/** Recent messages this process sent, so a reply to one needs no lookup. */
-const ownMessageIds = new Set<string>();
-const MAX_OWN_MESSAGE_IDS = 1000;
+/** Recent messages whose thread this line wrote in, so another reply there needs no lookup. */
+const joinedThreadIds = new Set<string>();
+const MAX_JOINED_THREAD_IDS = 1000;
 
-function rememberOwnMessage(messageId: string): void {
-  ownMessageIds.add(messageId);
-  if (ownMessageIds.size > MAX_OWN_MESSAGE_IDS)
-    ownMessageIds.delete(ownMessageIds.values().next().value!);
+function rememberJoinedThread(messageId: string): void {
+  joinedThreadIds.add(messageId);
+  if (joinedThreadIds.size > MAX_JOINED_THREAD_IDS)
+    joinedThreadIds.delete(joinedThreadIds.values().next().value!);
 }
 
 const RETRY_DELAYS_MS = [1_000, 2_000, 4_000, 8_000];
@@ -266,7 +266,7 @@ export async function sendMessageLinq(
       "Linq accepted the request without a usable receipt; delivery outcome is unknown",
     );
   }
-  rememberOwnMessage(messageId);
+  rememberJoinedThread(messageId);
   return {
     messageId,
     chatId,
@@ -329,16 +329,23 @@ export async function getAttachmentUrlLinq(
   return typeof data.download_url === "string" ? data.download_url : null;
 }
 
-/** Whether this line sent the message. Throws when Linq cannot say right now. */
-export async function isOwnMessageLinq(
+/**
+ * Whether this line sent one of the last 100 messages in the thread of `messageId`. iMessage points
+ * a reply at the first message of its thread, which is often the one the agent answered. Throws when
+ * Linq cannot say right now.
+ */
+export async function hasJoinedThreadLinq(
   messageId: string,
   token: string,
   signal?: AbortSignal,
 ): Promise<boolean> {
-  if (ownMessageIds.has(messageId)) return true;
+  if (joinedThreadIds.has(messageId)) return true;
   const timeout = AbortSignal.timeout(5000);
   const response = await fetch(
-    BASE + "/messages/" + encodeURIComponent(messageId),
+    BASE +
+      "/messages/" +
+      encodeURIComponent(messageId) +
+      "/thread?limit=100&order=desc",
     {
       headers: { Authorization: "Bearer " + token, "User-Agent": UA },
       redirect: "error",
@@ -349,11 +356,14 @@ export async function isOwnMessageLinq(
     await response.body?.cancel();
     const { status } = response;
     if (status >= 500 || status === 408 || status === 429)
-      throw new Error(`Linq message lookup failed (HTTP ${status})`);
+      throw new Error(`Linq thread lookup failed (HTTP ${status})`);
     // The message is gone or belongs to someone else.
     return false;
   }
-  const data = (await response.json()) as { is_from_me?: unknown };
-  if (data.is_from_me === true) rememberOwnMessage(messageId);
-  return data.is_from_me === true;
+  const { messages } = (await response.json()) as {
+    messages?: { is_from_me?: unknown }[];
+  };
+  const joined = messages?.some(({ is_from_me }) => is_from_me === true) ?? false;
+  if (joined) rememberJoinedThread(messageId);
+  return joined;
 }

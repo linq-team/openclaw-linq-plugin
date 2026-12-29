@@ -286,10 +286,10 @@ describe("group turns", () => {
 
   describe("a reply to an earlier message", () => {
     const lookups = () =>
-      fetcher.mock.calls.filter(([url]) => /\/messages\/[^/]+$/.test(String(url)));
-    it("counts as a mention when this line sent it, and is looked up once", async () => {
+      fetcher.mock.calls.filter(([url]) => /\/messages\/[^/]+\/thread\?/.test(String(url)));
+    it("counts as a mention when this line wrote in the thread, and is looked up once", async () => {
       fetcher.mockImplementation(async () =>
-        Response.json({ is_from_me: true }),
+        Response.json({ messages: [{ is_from_me: true }, { is_from_me: false }] }),
       );
       const reply = groupMessage(textPart("why?"), {}, "own-1");
       const rt = await run(reply, "skip");
@@ -300,6 +300,14 @@ describe("group turns", () => {
         }),
       );
       await run(reply, "skip");
+      expect(lookups()).toHaveLength(1);
+    });
+    it("does not count when only other people wrote in the thread", async () => {
+      fetcher.mockImplementation(async () =>
+        Response.json({ messages: [{ is_from_me: false }] }),
+      );
+      const rt = await run(groupMessage(textPart("why?"), {}, "own-0"), "skip");
+      expect(rt.inbound.dispatch).not.toHaveBeenCalled();
       expect(lookups()).toHaveLength(1);
     });
     it("is not looked up for a refused sender or when replies do not count", async () => {

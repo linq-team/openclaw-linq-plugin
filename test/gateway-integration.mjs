@@ -110,7 +110,14 @@ const accepted = [];
  * "hang" accepts and never answers.
  */
 const failures = new Map();
-/** Messages the plugin asked Linq about, and what Linq answers each time. */
+/** Message id -> the messages of its thread, oldest first. */
+const threads = new Map();
+const joinThread = (message, repliedTo) => {
+  const thread = threads.get(repliedTo) ?? [];
+  thread.push(message);
+  threads.set(message.id, thread);
+};
+/** Messages whose thread the plugin asked Linq for, and what Linq answers each time. */
 const lookups = [];
 const lookupAnswers = {
   "sent-before-restart": ["hang", 500, "ours"],
@@ -131,7 +138,9 @@ const fixture = createServer(async (req, res) => {
     res.end(JSON.stringify(value));
   };
   const send = /^\/api\/partner\/v3\/chats\/([^/]+)\/messages$/.exec(req.url);
-  const lookup = /^\/api\/partner\/v3\/messages\/([^/]+)$/.exec(req.url);
+  const lookup = /^\/api\/partner\/v3\/messages\/([^/]+)\/thread$/.exec(
+    req.url,
+  );
   if (req.url === "/v1/chat/completions") {
     const messages = body.messages ?? [];
     // OpenClaw may add its own context after the message, so take the last marker a user sent.
@@ -185,7 +194,7 @@ const fixture = createServer(async (req, res) => {
     json({ phone_numbers: [{ phone_number: "+15555550101" }] });
   } else if (send) {
     const chat = decodeURIComponent(send[1]);
-    const { parts, idempotency_key: key } = body.message;
+    const { parts, idempotency_key: key, reply_to } = body.message;
     const text = parts.map((part) => part.value ?? "").join("\n");
     attempts.push({ chat, key, text });
     const failure = failures.get(chat)?.shift();
@@ -196,6 +205,7 @@ const fixture = createServer(async (req, res) => {
     if (!message) {
       message = { chat, key, text, id: "reply-" + accepted.length };
       accepted.push(message);
+      joinThread({ id: message.id, is_from_me: true }, reply_to?.message_id);
     }
     if (failure === "drop") return req.socket.destroy();
     if (failure === "hang") return;
@@ -206,7 +216,8 @@ const fixture = createServer(async (req, res) => {
     const answer = lookupAnswers[id]?.shift();
     if (answer === "hang") return;
     if (typeof answer === "number") return json({ error: {} }, answer);
-    json({ id, is_from_me: answer === "ours" });
+    const thread = threads.get(id) ?? [{ id, is_from_me: answer === "ours" }];
+    json({ messages: thread.toReversed(), next_cursor: null });
   } else {
     // Read receipts and typing are optional; the plugin must work without them.
     res.writeHead(404).end();
@@ -399,6 +410,9 @@ async function post(
   } = {},
 ) {
   const { webhookPath, webhookSecret, fromPhone } = accounts[account];
+  // iMessage points a reply at the first message of its thread.
+  const threadStart = threads.get(replyTo)?.[0].id ?? replyTo;
+  joinThread({ id, is_from_me: false }, replyTo);
   const body = JSON.stringify({
     webhook_version: "2026-02-03",
     event_id: id,
@@ -421,7 +435,7 @@ async function post(
           : []),
         ...parts,
       ],
-      ...(replyTo ? { reply_to: { message_id: replyTo } } : {}),
+      ...(threadStart ? { reply_to: { message_id: threadStart } } : {}),
       direction: "inbound",
       service: group ? "iMessage" : "SMS",
     },
@@ -647,8 +661,10 @@ const scenarios = {
     const mark = marker("start");
     await post("replies", mark, { ...say, mention: true });
     const { id } = await replyTo("replies", mark);
+    // The agent's answer is in the thread of the message it answered, so these point at that one.
     await ask("replies", "to-the-agent", { ...say, replyTo: id });
-    assert(!lookups.includes(id), "its own recent message needs no lookup");
+    await ask("replies", "to-the-agent-again", { ...say, replyTo: id });
+    assert.equal(lookups.length, 1, "a thread with the agent is looked up once");
     for (const other of ["from-someone-else", "deleted"])
       await post("replies", "CONTEXT-" + other, { ...say, replyTo: other });
     // Linq does not answer at first; the message must wait, not be dropped.
@@ -658,7 +674,7 @@ const scenarios = {
     });
     assert(late.text.includes("CONTEXT-from-someone-else"));
     assert(late.text.includes("CONTEXT-deleted"));
-    assert.equal(sentTo("replies").length, 3);
+    assert.equal(sentTo("replies").length, 4);
     assert.equal(
       lookups.filter((entry) => entry === "sent-before-restart").length,
       3,

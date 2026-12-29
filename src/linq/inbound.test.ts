@@ -28,7 +28,7 @@ vi.mock("openclaw/plugin-sdk/media-runtime", () => ({
 }));
 vi.mock("./send.js", () => ({
   getAttachmentUrlLinq: attachmentUrl,
-  isOwnMessageLinq: ownMessage,
+  hasJoinedThreadLinq: ownMessage,
   sendMessageLinq: send,
   markAsReadLinq: send,
   startTypingLinq: send,

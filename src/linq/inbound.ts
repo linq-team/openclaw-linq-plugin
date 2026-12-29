@@ -28,7 +28,7 @@ import {
 } from "./ingress.js";
 import {
   getAttachmentUrlLinq,
-  isOwnMessageLinq,
+  hasJoinedThreadLinq,
   markAsReadLinq,
   sendMessageLinq,
   startTypingLinq,
@@ -294,9 +294,9 @@ export async function dispatchLinqInboundEvent(params: {
         }),
       })
     : undefined;
-  const isReplyToOwnMessage = async (messageId: string) => {
+  const isInThreadWithAgent = async (messageId: string) => {
     try {
-      return await isOwnMessageLinq(
+      return await hasJoinedThreadLinq(
         messageId,
         account.token,
         params.lifecycle?.abortSignal,
@@ -305,7 +305,7 @@ export async function dispatchLinqInboundEvent(params: {
       params.lifecycle?.abortSignal.throwIfAborted();
       if (!lastAttempt) throw error;
       params.log?.warn?.(
-        `linq: could not check who sent the message that ${message.message.id} replies to; treating it as not addressed to the agent`,
+        `linq: could not check whether ${message.message.id} replies in a thread with the agent; treating it as not addressed to the agent`,
       );
       return false;
     }
@@ -337,7 +337,7 @@ export async function dispatchLinqInboundEvent(params: {
       channel: CHANNEL_ID,
       accountId: account.accountId,
     }).replyToBot &&
-    (await isReplyToOwnMessage(repliedTo))
+    (await isInThreadWithAgent(repliedTo))
   ) {
     group = {
       ...group,
