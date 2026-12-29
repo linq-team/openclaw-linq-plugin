@@ -1,0 +1,101 @@
+name: Checks
+
+# Pull requests from forks run this too, so it uses no secrets and only reads the repository.
+# Never change `pull_request` to `pull_request_target`: that would run a stranger's code with
+# this repository's access.
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    # Every night, to notice a new OpenClaw release that breaks the plugin.
+    - cron: "23 9 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: checks-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  unit:
+    name: Types and unit tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build
+
+  gateway:
+    name: OpenClaw (${{ matrix.host }})
+    strategy:
+      fail-fast: false
+      matrix:
+        # minimum: the oldest version package.json allows. locked: the one in package-lock.json.
+        # latest: the newest release. It can break without a change here, so it does not run on
+        # pull requests.
+        host: ${{ fromJSON(github.event_name == 'pull_request' && '["minimum", "locked"]' || '["minimum", "locked", "latest"]') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      # Always built against the locked version, as the published package is.
+      - run: npm run build
+      - name: Switch to the ${{ matrix.host }} OpenClaw
+        if: matrix.host != 'locked'
+        env:
+          HOST: ${{ matrix.host }}
+        run: |
+          version=latest
+          if [ "$HOST" = minimum ]; then
+            version=$(node -p 'require("./package.json").peerDependencies.openclaw.replace(">=", "")')
+          fi
+          npm install --no-save --ignore-scripts --no-audit --no-fund "openclaw@$version"
+      - name: Show the OpenClaw version
+        run: node node_modules/openclaw/openclaw.mjs --version
+      - run: node test/integration.mjs
+      - run: node test/gateway-integration.mjs
+        env:
+          TMPDIR: ${{ runner.temp }}
+      - name: Keep the Gateway's files when a test fails
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: gateway-${{ matrix.host }}
+          path: |
+            ${{ runner.temp }}/linq-gateway-proof-*
+            !${{ runner.temp }}/linq-gateway-proof-*/package
+          if-no-files-found: ignore
+          retention-days: 7
+
+  # One name to require in the branch settings, whatever jobs exist above.
+  all:
+    name: All checks
+    if: always()
+    needs: [unit, gateway]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "$RESULTS"
+          for result in $RESULTS; do [ "$result" = success ] || exit 1; done
