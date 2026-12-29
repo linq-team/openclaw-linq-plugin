@@ -15,6 +15,7 @@ import {
   linqMessageAdapter,
   toLinqOutboundDeliveryResult,
 } from "./linq/message.js";
+import { linqMessageActions } from "./linq/reactions.js";
 import { resolveLinqOutboundSessionRoute } from "./linq/session-route.js";
 import { getLinqRuntime } from "./runtime.js";
 import { createLinqPluginBase } from "./channel-base.js";
@@ -104,6 +105,7 @@ export const linqPlugin: ChannelPlugin<ResolvedLinqAccount, LinqProbe> = {
     },
   },
   message: linqMessageAdapter,
+  actions: linqMessageActions,
   status: {
     defaultRuntime: {
       accountId: DEFAULT_ACCOUNT_ID,

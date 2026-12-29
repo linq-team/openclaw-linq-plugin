@@ -1,4 +1,8 @@
-export const LINQ_INBOUND_WEBHOOK_EVENTS = ["message.received"] as const;
+export const LINQ_INBOUND_WEBHOOK_EVENTS = [
+  "message.received",
+  "reaction.added",
+  "reaction.removed",
+] as const;
 
 const LINQ_API_BASE = "https://api.linqapp.com/api/partner/v3";
 const UA = "OpenClaw-Linq/1.0";
@@ -66,13 +70,9 @@ async function fetchLinq(
   return response;
 }
 
-function hasInboundWebhookEvents(
-  subscription: LinqWebhookSubscription,
-): boolean {
-  return LINQ_INBOUND_WEBHOOK_EVENTS.every((event) =>
-    subscription.subscribed_events.includes(event),
-  );
-}
+/** Setup by an older version asked for messages only, so that is what makes a subscription ours. */
+const receivesMessages = (subscription: LinqWebhookSubscription) =>
+  subscription.subscribed_events.includes("message.received");
 
 function matchesWebhookSubscription(params: {
   subscription: LinqWebhookSubscription;
@@ -85,7 +85,7 @@ function matchesWebhookSubscription(params: {
   if (!subscription.is_active) {
     return false;
   }
-  if (!hasInboundWebhookEvents(subscription)) {
+  if (!receivesMessages(subscription)) {
     return false;
   }
   if (subscription.target_url !== expectedUrl) {
@@ -135,7 +135,7 @@ export function findReplaceableLinqWebhookSubscriptions(
   );
 
   return subscriptions.filter((subscription) => {
-    if (!subscription.is_active || !hasInboundWebhookEvents(subscription)) {
+    if (!subscription.is_active || !receivesMessages(subscription)) {
       return false;
     }
     if (matchesWebhookSubscription({ subscription, targetUrl, phoneNumber })) {
@@ -180,6 +180,39 @@ export async function createLinqWebhookSubscription(params: {
       body: JSON.stringify(body),
     },
   );
+}
+
+/**
+ * Adds the events that this version needs to the subscription that setup made for this account, and
+ * says whether it did. Its other events, its number and its signing secret stay the same.
+ */
+export async function addInboundWebhookEvents(params: {
+  token: string;
+  targetUrl: string;
+  phoneNumber: string;
+  abortSignal?: AbortSignal;
+}): Promise<boolean> {
+  const subscription = findLinqWebhookSubscription(
+    await listLinqWebhookSubscriptions(params.token),
+    params.targetUrl,
+    params.phoneNumber,
+  );
+  const missing = LINQ_INBOUND_WEBHOOK_EVENTS.filter(
+    (event) => !subscription?.subscribed_events.includes(event),
+  );
+  if (!subscription || !missing.length || params.abortSignal?.aborted)
+    return false;
+  await fetchLinq(
+    params.token,
+    `/webhook-subscriptions/${encodeURIComponent(subscription.id)}`,
+    {
+      method: "PUT",
+      body: JSON.stringify({
+        subscribed_events: [...subscription.subscribed_events, ...missing],
+      }),
+    },
+  );
+  return true;
 }
 
 export async function deleteLinqWebhookSubscription(params: {

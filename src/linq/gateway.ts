@@ -17,6 +17,11 @@ import {
   dispatchLinqInboundEvent,
   normalizeLinqMessageReceivedData,
 } from "./inbound.js";
+import {
+  dispatchLinqReaction,
+  normalizeLinqReactionEvent,
+} from "./reactions.js";
+import { addInboundWebhookEvents } from "./subscriptions.js";
 import type { LinqWebhookEvent } from "./types.js";
 import { createLinqWebhookHandler } from "./webhook.js";
 
@@ -45,6 +50,9 @@ export function createLinqIngress(params: {
   >({
     queue: params.queue,
     inspect: (event) => {
+      const reaction = normalizeLinqReactionEvent(event);
+      if (reaction)
+        return { eventId: event.event_id, laneKey: reaction.chatId };
       if (event.event_type !== "message.received") return null;
       const message = normalizeLinqMessageReceivedData(event.data);
       if (!message) return null;
@@ -208,6 +216,17 @@ export async function monitorLinqProvider(
         currentAccount.config.inboundEnabled === false
       )
         return;
+      const reaction = normalizeLinqReactionEvent(event);
+      if (reaction)
+        return await dispatchLinqReaction({
+          cfg: current,
+          account: currentAccount,
+          reaction,
+          runtime: rt,
+          abortSignal: lifecycle.abortSignal,
+          previousAttempts: claim.attempts,
+          log: opts.runtime,
+        });
       const message = normalizeLinqMessageReceivedData(event.data);
       if (!message) return;
       await dispatchLinqInboundEvent({
@@ -248,6 +267,25 @@ export async function monitorLinqProvider(
       }),
     });
     opts.runtime?.info("Linq signed webhook registered at " + path);
+    // Not awaited: messages work without it.
+    if (account.config.webhookUrl)
+      void addInboundWebhookEvents({
+        token: account.token,
+        targetUrl: account.config.webhookUrl,
+        phoneNumber: account.fromPhone,
+        abortSignal: opts.abortSignal,
+      }).then(
+        (added) => {
+          if (added)
+            opts.runtime?.info(
+              "linq: added reactions to this account's webhook subscription, which only had messages",
+            );
+        },
+        (error) =>
+          opts.runtime?.warn?.(
+            `linq: could not check this account's webhook subscription for reactions; messages still work: ${String(error)}`,
+          ),
+      );
     await waitUntilAbort(opts.abortSignal);
   } finally {
     unregister?.();

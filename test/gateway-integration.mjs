@@ -96,6 +96,8 @@ const members = Object.fromEntries(
     "groupTools",
     "groupOwner",
     "groupOpen",
+    "reactions",
+    "groupReactions",
   ].map((name, index) => [name, "+155555502" + String(index).padStart(2, "0")]),
 );
 const stranger = "+15555550999";
@@ -124,6 +126,18 @@ const lookupAnswers = {
   "from-someone-else": ["theirs"],
   deleted: [404],
 };
+/** What Linq knows about each chat and message, and the reactions it accepted. */
+const chats = new Map();
+const messages = new Map();
+const reactions = [];
+/** The webhook subscription of the default account, as an older version of the plugin made it. */
+const subscription = {
+  id: "older",
+  is_active: true,
+  subscribed_events: ["message.received"],
+  target_url: "https://messages.example.com/linq-default",
+  phone_numbers: ["+15555550101"],
+};
 const ranFile = (mark) => path.join(home, "ran-" + mark);
 const textOf = (content) =>
   typeof content === "string"
@@ -141,32 +155,50 @@ const fixture = createServer(async (req, res) => {
   const lookup = /^\/api\/partner\/v3\/messages\/([^/]+)\/thread$/.exec(
     req.url,
   );
+  const reaction = /^\/api\/partner\/v3\/messages\/([^/]+)\/reactions$/.exec(
+    req.url,
+  );
+  const [, kind, id] =
+    /^\/api\/partner\/v3\/(chats|messages)\/([^/]+)$/.exec(req.url) ?? [];
+  const found =
+    req.method === "GET" &&
+    { chats, messages }[kind]?.get(decodeURIComponent(id));
   if (req.url === "/v1/chat/completions") {
-    const messages = body.messages ?? [];
-    // OpenClaw may add its own context after the message, so take the last marker a user sent.
-    const marker = messages
+    const prompt = body.messages ?? [];
+    // OpenClaw adds context around the message that can quote older ones, so take the newest marker.
+    const marker = prompt
       .filter((m) => m.role === "user")
       .flatMap((m) => textOf(m.content).match(/MARK-[a-z0-9-]+/g) ?? [])
+      .sort((a, b) => a.split("-").at(-1) - b.split("-").at(-1))
       .at(-1);
     modelRequests.push({
       marker,
-      text: messages.map((m) => textOf(m.content)).join("\n"),
+      text: prompt.map((m) => textOf(m.content)).join("\n"),
     });
-    modelImages += messages
+    modelImages += prompt
       .flatMap((m) => (Array.isArray(m.content) ? m.content : []))
       .filter((part) => part.image_url?.url?.startsWith("data:image/")).length;
     res.writeHead(200, { "Content-Type": "text/event-stream" });
-    // A message named "exec" makes the model run a command that leaves a file behind.
+    // A message named "exec" makes the model run a command that leaves a file behind, and one
+    // named "react" makes it react to that message.
+    const tool = {
+      exec: ["exec", { command: `touch "${ranFile(marker)}"` }],
+      react: [
+        // How OpenClaw offers tools that an agent rarely needs.
+        "tool_call",
+        { id: "message", args: { action: "react", emoji: "🎉" } },
+      ],
+    }[marker?.split("-")[1]];
     const runs =
-      marker?.startsWith("MARK-exec") &&
+      tool &&
       modelRequests.filter((entry) => entry.marker === marker).length === 1;
     const call = {
       index: 0,
       id: "call-" + modelRequests.length,
       type: "function",
       function: {
-        name: "exec",
-        arguments: JSON.stringify({ command: `touch "${ranFile(marker)}"` }),
+        name: tool?.[0],
+        arguments: JSON.stringify(tool?.[1]),
       },
     };
     for (const [delta, finish_reason] of runs
@@ -205,6 +237,7 @@ const fixture = createServer(async (req, res) => {
     if (!message) {
       message = { chat, key, text, id: "reply-" + accepted.length };
       accepted.push(message);
+      messages.set(message.id, { chat_id: chat, is_from_me: true, parts });
       joinThread({ id: message.id, is_from_me: true }, reply_to?.message_id);
     }
     if (failure === "drop") return req.socket.destroy();
@@ -218,6 +251,18 @@ const fixture = createServer(async (req, res) => {
     if (typeof answer === "number") return json({ error: {} }, answer);
     const thread = threads.get(id) ?? [{ id, is_from_me: answer === "ours" }];
     json({ messages: thread.toReversed(), next_cursor: null });
+  } else if (req.url === "/api/partner/v3/webhook-subscriptions") {
+    json({ subscriptions: [subscription] });
+  } else if (
+    req.method === "PUT" &&
+    req.url === "/api/partner/v3/webhook-subscriptions/older"
+  ) {
+    json(Object.assign(subscription, body));
+  } else if (found) {
+    json(found);
+  } else if (reaction) {
+    reactions.push({ message: decodeURIComponent(reaction[1]), ...body });
+    json({ status: "accepted" }, 202);
   } else {
     // Read receipts and typing are optional; the plugin must work without them.
     res.writeHead(404).end();
@@ -243,7 +288,11 @@ globalThis.fetch.mock = {};`,
 );
 const accounts = {
   // The top-level number, which must keep working next to the named accounts.
-  default: { fromPhone: "+15555550101", dmPolicy: "allowlist" },
+  default: {
+    fromPhone: "+15555550101",
+    dmPolicy: "allowlist",
+    webhookUrl: "https://messages.example.com/linq-default",
+  },
   // Capital letters: OpenClaw itself calls this account "open".
   Open: { fromPhone: "+15555550103", dmPolicy: "open" },
   pair: { fromPhone: "+15555550104", dmPolicy: "pairing", allowFrom: [] },
@@ -409,36 +458,48 @@ async function post(
     replyTo,
   } = {},
 ) {
-  const { webhookPath, webhookSecret, fromPhone } = accounts[account];
+  const { fromPhone } = accounts[account];
   // iMessage points a reply at the first message of its thread.
   const threadStart = threads.get(replyTo)?.[0].id ?? replyTo;
   joinThread({ id, is_from_me: false }, replyTo);
+  chats.set(chat, {
+    is_group: group,
+    handles: [
+      { handle: fromPhone, is_me: true },
+      { handle: from, is_me: false },
+    ],
+  });
+  messages.set(id, { chat_id: chat, is_from_me: false, parts: [] });
+  await deliver(account, id, signed, "message.received", {
+    id,
+    chat: { id: chat, is_group: group, owner_handle: { handle: fromPhone } },
+    sender_handle: { handle: from },
+    parts: [
+      ...(text
+        ? [
+            {
+              type: "text",
+              value: (mention ? "Dana " : "") + text,
+              mentions: mention
+                ? [{ handle: fromPhone, is_me: true, range: [0, 4] }]
+                : null,
+            },
+          ]
+        : []),
+      ...parts,
+    ],
+    ...(threadStart ? { reply_to: { message_id: threadStart } } : {}),
+    direction: "inbound",
+    service: group ? "iMessage" : "SMS",
+  });
+}
+async function deliver(account, id, signed, event_type, data) {
+  const { webhookPath, webhookSecret } = accounts[account];
   const body = JSON.stringify({
     webhook_version: "2026-02-03",
     event_id: id,
-    event_type: "message.received",
-    data: {
-      id,
-      chat: { id: chat, is_group: group, owner_handle: { handle: fromPhone } },
-      sender_handle: { handle: from },
-      parts: [
-        ...(text
-          ? [
-              {
-                type: "text",
-                value: (mention ? "Dana " : "") + text,
-                mentions: mention
-                  ? [{ handle: fromPhone, is_me: true, range: [0, 4] }]
-                  : null,
-              },
-            ]
-          : []),
-        ...parts,
-      ],
-      ...(threadStart ? { reply_to: { message_id: threadStart } } : {}),
-      direction: "inbound",
-      service: group ? "iMessage" : "SMS",
-    },
+    event_type,
+    data,
   });
   let status;
   // Like Linq, deliver again when the Gateway asks for it, for example while an account restarts.
@@ -472,13 +533,21 @@ async function post(
   }
   assert.equal(status, signed ? 200 : 401);
 }
+/** Someone puts a reaction on a message, or takes it off again. */
+const reactTo = (message, chat, from, custom_emoji, event = "added") =>
+  deliver("default", "event-" + ++nextEvent, true, "reaction." + event, {
+    chat_id: chat,
+    message_id: message,
+    reaction_type: "custom",
+    custom_emoji,
+    is_from_me: false,
+    from_handle: { handle: from },
+  });
 const sentTo = (chat) =>
   accepted.filter((entry) => entry.chat === chat).map((entry) => entry.text);
 const replyTo = (chat, mark) =>
   waitFor(`the reply to ${mark}`, () =>
-    accepted.find(
-      (entry) => entry.chat === chat && entry.text.includes(mark),
-    ),
+    accepted.find((entry) => entry.chat === chat && entry.text.includes(mark)),
   );
 /** Sends an ordinary message and returns the model request that answered it. */
 async function ask(chat, name, options) {
@@ -551,13 +620,14 @@ const scenarios = {
       150,
     );
     await replyTo("outage", next);
-    const positions = [
-      down,
-      "[attachment could not be downloaded]",
-      next,
-    ].map((part) => text.indexOf(part));
+    const positions = [down, "[attachment could not be downloaded]", next].map(
+      (part) => text.indexOf(part),
+    );
     assert(positions.every((position) => position >= 0));
-    assert.deepEqual(positions, positions.toSorted((a, b) => a - b));
+    assert.deepEqual(
+      positions,
+      positions.toSorted((a, b) => a - b),
+    );
     await ask("outage", "gone", media("gone"));
   },
   async "a failed send recovers without a duplicate"() {
@@ -588,7 +658,10 @@ const scenarios = {
     ).text;
     const positions = marks.map((mark) => text.indexOf(mark));
     assert(positions.every((position) => position >= 0));
-    assert.deepEqual(positions, positions.toSorted((a, b) => a - b));
+    assert.deepEqual(
+      positions,
+      positions.toSorted((a, b) => a - b),
+    );
   },
   async "on an open account only listed senders run commands"() {
     const open = { account: "Open" };
@@ -664,7 +737,11 @@ const scenarios = {
     // The agent's answer is in the thread of the message it answered, so these point at that one.
     await ask("replies", "to-the-agent", { ...say, replyTo: id });
     await ask("replies", "to-the-agent-again", { ...say, replyTo: id });
-    assert.equal(lookups.length, 1, "a thread with the agent is looked up once");
+    assert.equal(
+      lookups.length,
+      1,
+      "a thread with the agent is looked up once",
+    );
     for (const other of ["from-someone-else", "deleted"])
       await post("replies", "CONTEXT-" + other, { ...say, replyTo: other });
     // Linq does not answer at first; the message must wait, not be dropped.
@@ -717,6 +794,62 @@ const scenarios = {
     assert.equal(sentTo("unknown-chat").length, 1);
     assert(!reachedModel(refused) && !reachedModel(unknown));
   },
+  async "the agent reacts, and hears about reactions to its own messages"() {
+    const group = { group: true, mention: true, from: members.groupReactions };
+    const theirs = "message-with-reaction";
+    await ask("reactions", "react", { id: theirs });
+    await ask("reactions-group", "react", { ...group, id: "in-group" });
+    for (const message of [theirs, "in-group"])
+      assert.deepEqual(
+        reactions.filter((entry) => entry.message === message),
+        [{ message, operation: "add", type: "custom", custom_emoji: "🎉" }],
+      );
+    const talk = async (chat, options, from) => {
+      const { id } = await replyTo(
+        chat,
+        (await ask(chat, "talk", options)).marker,
+      );
+      const before = modelRequests.length;
+      await reactTo(id, chat, from, "🦊");
+      await reactTo(id, chat, from, "🦊", "removed");
+      await reactTo(id, chat, from, "🦊");
+      await reactTo(id, chat, stranger, "🐍");
+      await reactTo(options.id, chat, from, "🐢"); // on their own message
+      const { text } = await ask(chat, "after", { ...options, id: undefined });
+      assert.deepEqual(
+        [...text.matchAll(/reaction (added|removed): 🦊/gu)].map(
+          ([, how]) => how,
+        ),
+        ["added", "removed", "added"],
+      );
+      assert.doesNotMatch(text, /🐍|🐢/u);
+      const own = modelRequests
+        .slice(before)
+        .filter(({ text }) => text.includes("🦊"));
+      assert.equal(own.length, 1, "a reaction alone does not wake the agent");
+    };
+    await talk("reactions", { id: "talk-direct" }, members.reactions);
+    await talk("reactions-group", { ...group, id: "talk-group" }, group.from);
+    assert.equal(sentTo("reactions").length, 3, "a reaction gets no answer");
+    assert.equal(sentTo("reactions-group").length, 3);
+  },
+  async "a webhook made by an older version gets reactions at startup"() {
+    const { subscribed_events, ...rest } = await waitFor(
+      "the updated subscription",
+      () => subscription.subscribed_events.length > 1 && subscription,
+    );
+    assert.deepEqual(subscribed_events, [
+      "message.received",
+      "reaction.added",
+      "reaction.removed",
+    ]);
+    assert.deepEqual(rest, {
+      id: "older",
+      is_active: true,
+      target_url: accounts.default.webhookUrl,
+      phone_numbers: [accounts.default.fromPhone],
+    });
+  },
   async "an owner can make a group answer everything"() {
     const say = { group: true, from: members.groupOwner };
     await post("activation", "/activation always", { ...say, mention: true });
@@ -728,7 +861,10 @@ const scenarios = {
     failures.set("pairing", Array(5).fill("503"));
     const early = marker("early");
     await post("pairing", early, pair);
-    await waitFor("the failed pairing code", () => !failures.get("pairing").length);
+    await waitFor(
+      "the failed pairing code",
+      () => !failures.get("pairing").length,
+    );
     await post("pairing", marker("again"), pair);
     const challenge = await waitFor("the pairing code", () =>
       sentTo("pairing").find((text) => text.includes("Pairing code")),
@@ -780,7 +916,9 @@ try {
     Object.entries(scenarios).map(async ([name, run]) => {
       const started = Date.now();
       await run();
-      console.log(`PASS ${name} (${Math.round((Date.now() - started) / 1000)}s)`);
+      console.log(
+        `PASS ${name} (${Math.round((Date.now() - started) / 1000)}s)`,
+      );
     }),
   );
   const failed = Object.keys(scenarios).filter((name, index) => {

@@ -159,7 +159,11 @@ describe("Linq onboarding wizard", () => {
       expect.objectContaining({
         method: "POST",
         body: JSON.stringify({
-          subscribed_events: ["message.received"],
+          subscribed_events: [
+            "message.received",
+            "reaction.added",
+            "reaction.removed",
+          ],
           target_url:
             "https://messages.example.com/hooks/linq?version=2026-02-03",
           phone_numbers: [phone],
