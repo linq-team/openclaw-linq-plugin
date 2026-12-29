@@ -1,0 +1,80 @@
+name: Publish to ClawHub
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Preview only (uncheck to publish from main)
+        type: boolean
+        required: true
+        default: true
+
+permissions:
+  contents: read
+
+concurrency: publish-clawhub-${{ inputs.dry_run }}
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check publish source and owner
+        if: ${{ !inputs.dry_run }}
+        env:
+          CLAWHUB_OWNER: ${{ vars.CLAWHUB_OWNER }}
+        run: |
+          if [[ "$GITHUB_REPOSITORY" != 'linq-team/openclaw-linq-plugin' || "$GITHUB_REF" != 'refs/heads/main' ]]; then
+            echo '::error::Publish from linq-team/openclaw-linq-plugin on main, or select preview only.'
+            exit 1
+          fi
+          if [[ -z "$CLAWHUB_OWNER" ]]; then
+            echo '::error::Set the CLAWHUB_OWNER repository variable to the intended ClawHub publisher handle.'
+            exit 1
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+
+      - name: Check the plugin
+        run: |
+          npm ci --ignore-scripts
+          npm run check
+
+      - name: Pack the plugin for ClawHub
+        run: |
+          # Supply missing ClawHub metadata in the archive only, preserving explicit declarations.
+          jq --slurpfile lock package-lock.json '
+            .openclaw.compat.pluginApi //= .peerDependencies.openclaw |
+            .openclaw.build.openclawVersion //= $lock[0].packages["node_modules/openclaw"].version
+          ' package.json > "$RUNNER_TEMP/package.json"
+          mv "$RUNNER_TEMP/package.json" package.json
+          # Keep workflow files out of the package without losing npm's default exclusions.
+          test -f .npmignore || cp .gitignore .npmignore
+          printf '\n/.github/\n' >> .npmignore
+          npm pack --ignore-scripts --pack-destination "$RUNNER_TEMP"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linq-clawhub
+          path: ${{ runner.temp }}/openclaw-linq-plugin-*.tgz
+          if-no-files-found: error
+
+  publish:
+    needs: package
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+    uses: openclaw/clawhub/.github/workflows/package-publish.yml@9b2fe558d26dd1f73fa7bed106fbc8d8eb93edfd
+    with:
+      dry_run: ${{ inputs.dry_run }}
+      package_artifact_name: linq-clawhub
+      display_name: Linq
+      owner: ${{ vars.CLAWHUB_OWNER }}
+    secrets:
+      clawhub_token: ${{ !inputs.dry_run && secrets.CLAWHUB_TOKEN || '' }}
