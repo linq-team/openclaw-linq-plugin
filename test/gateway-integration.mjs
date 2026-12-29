@@ -793,11 +793,16 @@ const scenarios = {
       const before = modelRequests.length;
       await reactTo(id, chat, from, "🦊");
       await reactTo(id, chat, from, "🦊", "removed");
+      await reactTo(id, chat, from, "🦊");
       await reactTo(id, chat, stranger, "🐍");
       await reactTo(options.id, chat, from, "🐢"); // on their own message
       const { text } = await ask(chat, "after", { ...options, id: undefined });
-      assert.match(text, /reaction added: 🦊/u);
-      assert.match(text, /reaction removed: 🦊/u);
+      assert.deepEqual(
+        [...text.matchAll(/reaction (added|removed): 🦊/gu)].map(
+          ([, how]) => how,
+        ),
+        ["added", "removed", "added"],
+      );
       assert.doesNotMatch(text, /🐍|🐢/u);
       const own = modelRequests
         .slice(before)

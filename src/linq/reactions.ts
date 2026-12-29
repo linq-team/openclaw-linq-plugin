@@ -29,16 +29,18 @@ const TAPBACKS = {
   emphasize: "‼️",
   question: "❓",
 } as const;
-const EMOJI = /\p{Extended_Pictographic}|\p{Regional_Indicator}|\u20E3/u;
-const MAX_EMOJI_LENGTH = 32;
+// The whole value must be one emoji: someone else's text must not reach the agent as a reaction.
+const ONE_EMOJI = new RegExp("^\\p{RGI_Emoji}$", "v");
 // A reaction is not worth holding up the messages that follow it in the chat.
 const MAX_ATTEMPTS = 2;
 const PREVIEW_LENGTH = 100;
 
-const isEmoji = (value: string) =>
-  value.length <= MAX_EMOJI_LENGTH && EMOJI.test(value) && !/\s/u.test(value);
 /** The same emoji can come with or without the character that asks for its color version. */
 const bare = (emoji: string) => emoji.replaceAll("\uFE0F", "");
+const isEmoji = (value: string) =>
+  [value, bare(value), bare(value) + "\uFE0F"].some((each) =>
+    ONE_EMOJI.test(each),
+  );
 
 export function toLinqReaction(emoji: string): LinqReaction {
   const value = emoji.trim();
@@ -94,6 +96,17 @@ export function normalizeLinqReactionEvent(event: {
 }
 
 type LinqHandle = { handle?: unknown; is_me?: unknown };
+const PHONE = /^\+[1-9]\d{6,14}$/u;
+const handlesOf = (chat: Record<string, unknown> | null) =>
+  (chat?.handles ?? []) as LinqHandle[];
+/** An API token can have several lines, and each has its own chats. */
+const isChatOfLine = (
+  chat: Record<string, unknown> | null,
+  account: ResolvedLinqAccount,
+) =>
+  handlesOf(chat).some(
+    ({ handle, is_me }) => is_me === true && handle === account.fromPhone,
+  );
 
 /** Tells the agent, with its next turn, that someone reacted to one of its messages. */
 export async function dispatchLinqReaction(params: {
@@ -116,10 +129,10 @@ export async function dispatchLinqReaction(params: {
     // Unlike a message, a reaction does not say whether its chat is a group.
     const chat = await read("/chats/" + encodeURIComponent(reaction.chatId));
     const isGroup = chat?.is_group;
-    const isOwnLine = (chat?.handles as LinqHandle[] | undefined)?.some(
-      ({ handle, is_me }) => is_me === true && handle === account.fromPhone,
-    );
+    const isOwnLine = isChatOfLine(chat, account);
     if (typeof isGroup !== "boolean" || !isOwnLine) return;
+    // As for messages: an Apple ID address can only take part in a group.
+    if (!isGroup && !PHONE.test(sender)) return;
     if (
       isGroup &&
       (listLinqNumbers(cfg).has(sender) ||
@@ -168,7 +181,6 @@ export async function dispatchLinqReaction(params: {
         ` [message_id: ${reaction.messageId}]`,
       {
         sessionKey: route.sessionKey,
-        contextKey: `linq:reaction:${reaction.operation}:${reaction.messageId}:${sender}:${reaction.emoji}`,
       },
     );
   } catch (error) {
@@ -191,20 +203,22 @@ async function readTargetMessage(
     account.token,
   );
   const target = parseLinqTarget(to, account.accountId);
+  if (target.accountId !== account.accountId)
+    throw new Error("Linq target account does not match selected account");
   let inTarget = false;
   if (typeof message?.chat_id === "string") {
-    if (target.kind !== "phone") inTarget = message.chat_id === target.chatId;
-    else {
-      const chat = await readLinq(
-        "/chats/" + encodeURIComponent(message.chat_id),
-        account.token,
-      );
-      inTarget =
-        chat?.is_group === false &&
-        (chat.handles as LinqHandle[]).some(
-          ({ handle, is_me }) => !is_me && handle === target.phone,
-        );
-    }
+    const chat = await readLinq(
+      "/chats/" + encodeURIComponent(message.chat_id),
+      account.token,
+    );
+    inTarget =
+      isChatOfLine(chat, account) &&
+      (target.kind === "phone"
+        ? chat?.is_group === false &&
+          handlesOf(chat).some(
+            ({ handle, is_me }) => !is_me && handle === target.phone,
+          )
+        : message.chat_id === target.chatId);
   }
   if (!message || !inTarget)
     throw new Error("Linq has no such message in this conversation");
