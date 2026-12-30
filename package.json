@@ -1,6 +1,6 @@
 {
   "name": "openclaw-linq-plugin",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Linq iMessage channel plugin for OpenClaw — real iMessage over API, no Mac required",
   "type": "module",
   "main": "dist/index.js",

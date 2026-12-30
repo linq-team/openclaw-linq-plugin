@@ -9,10 +9,12 @@ Requires **OpenClaw 2026.10.1 or newer**. Automated package and Gateway checks c
 Install the plugin from ClawHub:
 
 ```bash
-openclaw plugins install clawhub:openclaw-linq-plugin
+openclaw plugins install clawhub:@linq/openclaw-linq-plugin
 ```
 
-Keep the `clawhub:` prefix: without it, older OpenClaw versions look for the package on npm, where it isn't published.
+Use the full name. ClawHub doesn't find the package without `@linq/`, and without `clawhub:` older OpenClaw versions look for it on npm, where it isn't published.
+
+OpenClaw shows ClawHub's security audit and the plugin's capabilities, and asks you to accept each. In a script, add `--accept-capabilities`.
 
 To try a change that isn't released yet, build the package from a checkout and install it:
 
