@@ -174,6 +174,10 @@ const fixture = createServer(async (req, res) => {
     modelRequests.push({
       marker,
       text: prompt.map((m) => textOf(m.content)).join("\n"),
+      sinceLastAnswer: prompt
+        .slice(prompt.findLastIndex((m) => m.role === "assistant") + 1)
+        .map((m) => textOf(m.content))
+        .join("\n"),
     });
     modelImages += prompt
       .flatMap((m) => (Array.isArray(m.content) ? m.content : []))
@@ -717,9 +721,10 @@ const scenarios = {
     assert(first.text.includes("CONTEXT-lunch"), "waiting messages are shown");
     assert(!first.text.includes("CONTEXT-elsewhere"), "groups stay separate");
     const second = await ask("group", "second", ask1);
+    // Newer OpenClaw versions keep the first question, with its waiting messages, in the conversation.
     assert(
-      second.text.split("CONTEXT-lunch").length <= 2,
-      "but only once; newer OpenClaw versions keep them in the conversation",
+      !second.sinceLastAnswer.includes("CONTEXT-lunch"),
+      "but only once",
     );
     await ask("group", "claw-by-name", say);
     assert.equal(sentTo("group").length, 4);
@@ -927,6 +932,13 @@ try {
     return true;
   });
   assert.deepEqual(failed, []);
+  // OpenClaw warns before it removes something that the plugin uses.
+  const deprecated = /Plugin (SDK|linq): .* is deprecated.*/;
+  assert(
+    !deprecated.test(output),
+    "the plugin uses something that OpenClaw will remove: " +
+      output.match(deprecated)?.[0],
+  );
   if ("a crash during a send".includes(only)) {
     await crashDuringSend();
     console.log("PASS a crash during a send");

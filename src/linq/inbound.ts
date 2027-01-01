@@ -512,7 +512,13 @@ export async function dispatchLinqInboundEvent(params: {
         : {}),
       // Commands never start a run, so they leave the waiting messages for the next question.
       ...(history
-        ? { replyOptions: { onAgentRunStart: () => history.consume() } }
+        ? {
+            replyOptions: {
+              onPreparedAgentRunStart: () => history.consume(),
+              // For OpenClaw versions without the callback above. Newer ones call only that one.
+              onAgentRunStart: () => history.consume(),
+            },
+          }
         : {}),
       delivery: {
         durable: { to: replyTarget },

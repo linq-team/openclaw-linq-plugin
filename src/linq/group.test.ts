@@ -163,9 +163,14 @@ describe("own mention removal", () => {
 });
 
 describe("group turns", () => {
-  type Dispatched = { replyOptions?: { onAgentRunStart?: () => void } };
-  const agentRuns = async (turn: Dispatched) =>
-    turn.replyOptions?.onAgentRunStart?.();
+  // OpenClaw renamed this callback. The plugin passes both names, and a host calls one of them.
+  const runStartNames = ["onPreparedAgentRunStart", "onAgentRunStart"] as const;
+  type RunStartName = (typeof runStartNames)[number];
+  type Dispatched = { replyOptions?: { [Name in RunStartName]?: () => void } };
+  const agentRuns = async (
+    turn: Dispatched,
+    name: RunStartName = "onPreparedAgentRunStart",
+  ) => turn.replyOptions?.[name]?.();
   const run = async (
     message: LinqMessageReceivedData,
     admission: "dispatch" | "skip" | "drop",
@@ -250,7 +255,7 @@ describe("group turns", () => {
   });
   const waiting = () =>
     [...linqGroupHistory.values()].flat().map((entry) => entry.body);
-  it("drops waiting messages only once an agent run has them", async () => {
+  it.each(runStartNames)("drops waiting messages only once an agent run has them (%s)", async (name) => {
     const ask = groupMessage(textPart("Claw?", [mention(true, 0, 4)]));
     await run(groupMessage(textPart("first")), "skip");
     // A command, or a turn that fails before the agent starts.
@@ -263,7 +268,7 @@ describe("group turns", () => {
     expect(waiting()).toEqual(["first"]);
     const rt = await run(ask, "dispatch", async (turn) => {
       await run(groupMessage(textPart("during")), "skip");
-      await agentRuns(turn);
+      await agentRuns(turn, name);
     });
     expect(rt.inbound.buildContext.mock.lastCall?.[0].message).toMatchObject({
       inboundHistory: [{ body: "first" }],
